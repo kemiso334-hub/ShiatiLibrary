@@ -154,11 +154,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openBook(b: Book) {
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(android.net.Uri.parse(b.path), "*/*")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (b.format.equals("pdf", true)) {
+            val intent = Intent(this, PdfReaderActivity::class.java).apply { putExtra("path", b.path) }
+            startActivity(intent)
+        } else {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(android.net.Uri.parse(b.path), "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
         }
-        startActivity(intent)
     }
 
     private fun exportBook(b: Book) {

@@ -78,7 +78,15 @@ class MainActivity : AppCompatActivity() {
         if (showDeleteMode) {
             val deleteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             val btnSelectAll = Button(this).apply { text = "تحديد الكل" }
-            btnSelectAll.setOnClickListener { selectedForDelete.clear(); selectedForDelete.addAll(filtered); showMainWithFilter(q, cat) }
+            btnSelectAll.setOnClickListener {
+                selectedForDelete.clear()
+                val filtered = books.filter { b ->
+                    (q.isBlank() || b.title.contains(q, true) || b.author.contains(q, true)) &&
+                    (cat == "الكل" || b.category == cat)
+                }
+                selectedForDelete.addAll(filtered)
+                showMainWithFilter(q, cat)
+            }
             deleteRow.addView(btnSelectAll)
             val btnDeleteSelected = Button(this).apply { text = "حذف المحدد (${selectedForDelete.size})" }
             btnDeleteSelected.setOnClickListener {

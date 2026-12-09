@@ -418,7 +418,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 val idx = books.indexOf(target)
                 if (idx >= 0) {
-                    val newFormat = pickedName?.substringAfterLast('.', null) ?: target.format
+                    val afterDot = pickedName?.substringAfterLast('.', "") ?: ""
+                    val newFormat = if (afterDot.isNotEmpty()) afterDot else target.format
                     books[idx] = target.copy(path = uri.toString(), format = newFormat)
                     saveBooks()
                     android.widget.Toast.makeText(this, "تم ربط الملف بالكتاب بنجاح", android.widget.Toast.LENGTH_SHORT).show()

@@ -122,22 +122,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun exportBook(b: Book) {
-        val uri = android.net.Uri.parse(b.path)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "*/*"
-            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_STREAM, android.net.Uri.parse(b.path))
             putExtra(Intent.EXTRA_SUBJECT, b.title)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
     }
 
     private fun exportAll() {
-        val uris = ArrayList<android.net.Uri>()
-        books.forEach { uris.add(android.net.Uri.parse(it.path)) }
         val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "*/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(books.map { android.net.Uri.parse(it.path) }))
             putExtra(Intent.EXTRA_SUBJECT, "مكتبة شيعتي")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -151,7 +147,7 @@ class MainActivity : AppCompatActivity() {
         db.execSQL("DELETE FROM books")
         books.forEach { b -> db.execSQL("INSERT INTO books VALUES (?,?,?,?,?)", arrayOf(b.title, b.author, b.category, b.path, b.format)) }
         db.close()
-        val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", dbFile)
+        val uri = androidx.core.content.FileProvider.getUriForFile(this, "com.shiati.library.fileprovider", dbFile)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "*/*"
             putExtra(Intent.EXTRA_STREAM, uri)
@@ -207,5 +203,3 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
-EOF
-echo done

@@ -12,6 +12,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: android.content.SharedPreferences
     private val books = mutableListOf<Book>()
     private lateinit var container: LinearLayout
+    private var showDeleteMode = false
+    private val selectedForDelete = mutableSetOf<Book>()
 
     data class Book(val title: String, val author: String, val category: String, val path: String, val format: String)
 
@@ -69,6 +71,26 @@ class MainActivity : AppCompatActivity() {
         btnExportDb.setOnClickListener { exportDb() }
         container.addView(btnExportDb)
 
+        val btnDeleteMode = Button(this).apply { text = if (showDeleteMode) "إلغاء الحذف" else "وضع الحذف" }
+        btnDeleteMode.setOnClickListener { showDeleteMode = !showDeleteMode; selectedForDelete.clear(); showMainWithFilter(q, cat) }
+        container.addView(btnDeleteMode)
+
+        if (showDeleteMode) {
+            val deleteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val btnSelectAll = Button(this).apply { text = "تحديد الكل" }
+            btnSelectAll.setOnClickListener { selectedForDelete.clear(); selectedForDelete.addAll(filtered); showMainWithFilter(q, cat) }
+            deleteRow.addView(btnSelectAll)
+            val btnDeleteSelected = Button(this).apply { text = "حذف المحدد (${selectedForDelete.size})" }
+            btnDeleteSelected.setOnClickListener {
+                books.removeAll(selectedForDelete)
+                selectedForDelete.clear()
+                saveBooks()
+                showMainWithFilter(q, cat)
+            }
+            deleteRow.addView(btnDeleteSelected)
+            container.addView(deleteRow)
+        }
+
         val btnImportDb = Button(this).apply { text = "استيراد قاعدة بيانات" }
         btnImportDb.setOnClickListener {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
@@ -82,6 +104,15 @@ class MainActivity : AppCompatActivity() {
         }
         filtered.forEach { b ->
             val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(12, 8, 12, 8) }
+            if (showDeleteMode) {
+                val cb = CheckBox(this).apply {
+                    isChecked = selectedForDelete.contains(b)
+                    setOnCheckedChangeListener { _, isChecked ->
+                        if (isChecked) selectedForDelete.add(b) else selectedForDelete.remove(b)
+                    }
+                }
+                card.addView(cb)
+            }
             card.addView(TextView(this).apply { text = b.title; textSize = 18f })
             if (b.author.isNotEmpty()) card.addView(TextView(this).apply { text = "المؤلف: ${b.author}" })
             if (b.category.isNotEmpty()) card.addView(TextView(this).apply { text = "القسم: ${b.category}" })
@@ -91,9 +122,9 @@ class MainActivity : AppCompatActivity() {
             btnOpen.setOnClickListener { openBook(b) }
             row.addView(btnOpen)
             val btnExport = Button(this).apply { text = "تصدير" }
-        btnExport.setOnClickListener {
-            try { exportBook(b) } catch (e: Exception) { android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
-        }
+            btnExport.setOnClickListener {
+                try { exportBook(b) } catch (e: Exception) { android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
+            }
             row.addView(btnExport)
             val btnDelete = Button(this).apply { text = "حذف" }
             btnDelete.setOnClickListener {
@@ -115,22 +146,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openBook(b: Book) {
-        if (b.format.equals("pdf", true)) {
-            val intent = Intent(this, PdfReaderActivity::class.java).apply { putExtra("path", b.path) }
-            startActivity(intent)
-        } else {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(android.net.Uri.parse(b.path), "*/*")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(intent)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(android.net.Uri.parse(b.path), "*/*")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        startActivity(intent)
     }
 
     private fun exportBook(b: Book) {
+        val file = File(b.path)
+        val uri = if (file.exists()) {
+            android.net.Uri.fromFile(file)
+        } else {
+            android.net.Uri.parse(b.path)
+        }
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "*/*"
-            putExtra(Intent.EXTRA_STREAM, android.net.Uri.parse(b.path))
+            putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, b.title)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -138,9 +170,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun exportAll() {
+        val uris = books.mapNotNull { b ->
+            val file = File(b.path)
+            if (file.exists()) android.net.Uri.fromFile(file) else null
+        }
+        if (uris.isEmpty()) {
+            android.widget.Toast.makeText(this, "لا توجد ملفات للتصدير", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
         val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "*/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(books.map { android.net.Uri.parse(it.path) }))
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
             putExtra(Intent.EXTRA_SUBJECT, "مكتبة شيعتي")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }

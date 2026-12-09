@@ -207,8 +207,8 @@ class PdfReaderActivity : AppCompatActivity() {
     }
 
     private fun updatePageViewsTheme() {
-        if (readingMode == 1) {
-            // Vertical scroll mode
+        if (readingMode == 1 && ::verticalContainer.isInitialized) {
+            // Vertical scroll mode - only if container is initialized
             for (i in 0 until verticalContainer.childCount) {
                 val child = verticalContainer.getChildAt(i)
                 if (child is FrameLayout) {
@@ -698,11 +698,15 @@ class PdfReaderActivity : AppCompatActivity() {
     private fun restoreState() {
         when (readingMode) {
             0 -> {
-                viewPager.setCurrentItem(currentPage, false)
+                if (::viewPager.isInitialized) {
+                    viewPager.setCurrentItem(currentPage, false)
+                }
             }
             1 -> {
-                verticalScrollView.post {
-                    verticalScrollView.scrollTo(0, lastScrollY)
+                if (::verticalScrollView.isInitialized) {
+                    verticalScrollView.post {
+                        verticalScrollView.scrollTo(0, lastScrollY)
+                    }
                 }
             }
         }

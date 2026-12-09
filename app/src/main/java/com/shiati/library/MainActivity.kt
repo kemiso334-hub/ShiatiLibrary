@@ -63,6 +63,15 @@ class MainActivity : AppCompatActivity() {
         val btnExportAll = Button(this).apply { text = "تصدير كل الكتب" }
         btnExportAll.setOnClickListener { exportAll() }
         container.addView(btnExportAll)
+        val btnExportDb = Button(this).apply { text = "تصدير قاعدة بيانات" }
+        btnExportDb.setOnClickListener { exportDb() }
+        container.addView(btnExportDb)
+        val btnImportDb = Button(this).apply { text = "استيراد قاعدة بيانات" }
+        btnImportDb.setOnClickListener {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
+            startActivityForResult(intent, 1002)
+        }
+        container.addView(btnImportDb)
 
         val filtered = books.filter { b ->
             (q.isBlank() || b.title.contains(q, true) || b.author.contains(q, true)) &&
@@ -97,11 +106,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openBook(b: Book) {
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(android.net.Uri.parse(b.path), "*/*")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (b.format.equals("pdf", true)) {
+            val intent = Intent(this, PdfReaderActivity::class.java).apply { putExtra("path", b.path) }
+            startActivity(intent)
+        } else {
+            // Try to read as text, else external
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(android.net.Uri.parse(b.path), "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
         }
-        startActivity(intent)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -125,7 +140,10 @@ class MainActivity : AppCompatActivity() {
             android.widget.Toast.makeText(this, "تم استيراد ${uris.size} كتاب", android.widget.Toast.LENGTH_SHORT).show()
             showMainWithFilter("", "الكل")
         }
-    }
+        if (requestCode == 1002 && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            importDb(uri)
+        }
 
     private fun exportBook(b: Book) {
         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -136,12 +154,37 @@ class MainActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
     }
 
-    private fun exportAll() {
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+    private fun exportDb() {
+        val dbFile = File(filesDir, "shiati_library.db")
+        val db = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile.path, null)
+        db.execSQL("CREATE TABLE IF NOT EXISTS books (title TEXT, author TEXT, category TEXT, path TEXT, format TEXT)")
+        db.execSQL("DELETE FROM books")
+        books.forEach { b -> db.execSQL("INSERT INTO books VALUES (?,?,?,?,?)", arrayOf(b.title, b.author, b.category, b.path, b.format)) }
+        db.close()
+        val intent = Intent(Intent.ACTION_SEND).apply {
             type = "*/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(books.map { Uri.parse(it.path) }))
-            putExtra(Intent.EXTRA_SUBJECT, "مكتبة شيعتي")
+            putExtra(Intent.EXTRA_STREAM, android.net.Uri.fromFile(dbFile))
+            putExtra(Intent.EXTRA_SUBJECT, "shiati_library.db")
         }
-        startActivity(Intent.createChooser(intent, "تصدير كل الكتب"))
+        startActivity(Intent.createChooser(intent, "تصدير قاعدة بيانات"))
+    }
+
+    private fun importDb(uri: Uri) {
+        try {
+            val tmp = File(filesDir, "import_tmp.db")
+            contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { output -> input.copyTo(output) } }
+            val db = android.database.sqlite.SQLiteDatabase.openDatabase(tmp.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY)
+            val cursor = db.rawQuery("SELECT title,author,category,path,format FROM books", null)
+            while (cursor.moveToNext()) {
+                val book = Book(cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getString(3), cursor.getString(4))
+                books.add(book)
+            }
+            cursor.close(); db.close(); tmp.delete()
+            saveBooks()
+            android.widget.Toast.makeText(this, "تم استيراد قاعدة البيانات", android.widget.Toast.LENGTH_SHORT).show()
+            showMainWithFilter("", "الكل")
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 }

@@ -19,5 +19,6 @@
             </intent-filter>
         </activity>
         <receiver android:name=".QuranVerseReceiver" android:exported="false" />
+        <activity android:name=".PdfReaderActivity" android:exported="false" />
     </application>
 </manifest>

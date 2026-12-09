@@ -60,12 +60,15 @@ class MainActivity : AppCompatActivity() {
             startActivityForResult(intent, 1001)
         }
         container.addView(btnImport)
+
         val btnExportAll = Button(this).apply { text = "تصدير كل الكتب" }
         btnExportAll.setOnClickListener { exportAll() }
         container.addView(btnExportAll)
+
         val btnExportDb = Button(this).apply { text = "تصدير قاعدة بيانات" }
         btnExportDb.setOnClickListener { exportDb() }
         container.addView(btnExportDb)
+
         val btnImportDb = Button(this).apply { text = "استيراد قاعدة بيانات" }
         btnImportDb.setOnClickListener {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
@@ -110,55 +113,12 @@ class MainActivity : AppCompatActivity() {
             val intent = Intent(this, PdfReaderActivity::class.java).apply { putExtra("path", b.path) }
             startActivity(intent)
         } else {
-            // Try to read as text, else external
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(android.net.Uri.parse(b.path), "*/*")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(intent)
         }
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1001 && resultCode == RESULT_OK) {
-            val uris = mutableListOf<Uri>()
-            data?.data?.let { uris.add(it) }
-            data?.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
-            uris.forEach { uri ->
-                var name = uri.lastPathSegment ?: "كتاب"
-                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0) name = cursor.getString(idx)
-                    }
-                }
-                val book = Book(title = name, author = "", category = "", path = uri.toString(), format = name.substringAfterLast('.', "pdf"))
-                books.add(book)
-            }
-            saveBooks()
-            android.widget.Toast.makeText(this, "تم استيراد ${uris.size} كتاب", android.widget.Toast.LENGTH_SHORT).show()
-            showMainWithFilter("", "الكل")
-        }
-        if (requestCode == 1002 && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            importDb(uri)
-        }
-
-    private fun exportAll() {
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "*/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(books.map { Uri.parse(it.path) }))
-            putExtra(Intent.EXTRA_SUBJECT, "مكتبة شيعتي")
-        }
-        startActivity(Intent.createChooser(intent, "تصدير كل الكتب"))
-    }
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "*/*"
-            putExtra(Intent.EXTRA_STREAM, Uri.parse(b.path))
-            putExtra(Intent.EXTRA_SUBJECT, b.title)
-        }
-        startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
     }
 
     private fun exportBook(b: Book) {
@@ -168,6 +128,15 @@ class MainActivity : AppCompatActivity() {
             putExtra(Intent.EXTRA_SUBJECT, b.title)
         }
         startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
+    }
+
+    private fun exportAll() {
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(books.map { android.net.Uri.parse(it.path) }))
+            putExtra(Intent.EXTRA_SUBJECT, "مكتبة شيعتي")
+        }
+        startActivity(Intent.createChooser(intent, "تصدير كل الكتب"))
     }
 
     private fun exportDb() {
@@ -203,4 +172,33 @@ class MainActivity : AppCompatActivity() {
             android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
         }
     }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 1001 && resultCode == RESULT_OK) {
+            val uris = mutableListOf<Uri>()
+            data?.data?.let { uris.add(it) }
+            data?.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
+            uris.forEach { uri ->
+                var name = uri.lastPathSegment ?: "كتاب"
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) name = cursor.getString(idx)
+                    }
+                }
+                val book = Book(title = name, author = "", category = "", path = uri.toString(), format = name.substringAfterLast('.', "pdf"))
+                books.add(book)
+            }
+            saveBooks()
+            android.widget.Toast.makeText(this, "تم استيراد ${uris.size} كتاب", android.widget.Toast.LENGTH_SHORT).show()
+            showMainWithFilter("", "الكل")
+        }
+        if (requestCode == 1002 && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            importDb(uri)
+        }
+    }
 }
+EOF
+echo done

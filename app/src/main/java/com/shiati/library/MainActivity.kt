@@ -54,12 +54,15 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(filterRow)
 
-        val btnImport = Button(this).apply { text = "استيراد كتاب" }
+        val btnImport = Button(this).apply { text = "استيراد كتاب/كتب" }
         btnImport.setOnClickListener {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true) }
             startActivityForResult(intent, 1001)
         }
         container.addView(btnImport)
+        val btnExportAll = Button(this).apply { text = "تصدير كل الكتب" }
+        btnExportAll.setOnClickListener { exportAll() }
+        container.addView(btnExportAll)
 
         val filtered = books.filter { b ->
             (q.isBlank() || b.title.contains(q, true) || b.author.contains(q, true)) &&
@@ -71,9 +74,23 @@ class MainActivity : AppCompatActivity() {
             if (b.author.isNotEmpty()) card.addView(TextView(this).apply { text = "المؤلف: ${b.author}" })
             if (b.category.isNotEmpty()) card.addView(TextView(this).apply { text = "القسم: ${b.category}" })
             card.addView(TextView(this).apply { text = "الصيغة: ${b.format}" })
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             val btnOpen = Button(this).apply { text = "فتح" }
             btnOpen.setOnClickListener { openBook(b) }
-            card.addView(btnOpen)
+            row.addView(btnOpen)
+            val btnExport = Button(this).apply { text = "تصدير" }
+            btnExport.setOnClickListener { exportBook(b) }
+            row.addView(btnExport)
+            val btnDelete = Button(this).apply { text = "حذف" }
+            btnDelete.setOnClickListener {
+                android.app.AlertDialog.Builder(this).setTitle("حذف").setMessage("حذف ${b.title}؟").setPositiveButton("نعم") { _, _ ->
+                    books.remove(b)
+                    saveBooks()
+                    showMainWithFilter(q, cat)
+                }.setNegativeButton("لا", null).show()
+            }
+            row.addView(btnDelete)
+            card.addView(row)
             container.addView(card)
         }
         if (filtered.isEmpty()) container.addView(TextView(this).apply { text = "لا توجد كتب. استورد كتباً من جهازك." })
@@ -90,20 +107,41 @@ class MainActivity : AppCompatActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 1001 && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            var name = uri.lastPathSegment ?: "كتاب"
-            // Try to get real display name
-            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) name = cursor.getString(idx)
+            val uris = mutableListOf<Uri>()
+            data?.data?.let { uris.add(it) }
+            data?.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
+            uris.forEach { uri ->
+                var name = uri.lastPathSegment ?: "كتاب"
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) name = cursor.getString(idx)
+                    }
                 }
+                val book = Book(title = name, author = "", category = "", path = uri.toString(), format = name.substringAfterLast('.', "pdf"))
+                books.add(book)
             }
-            val book = Book(title = name, author = "", category = "", path = uri.toString(), format = name.substringAfterLast('.', "pdf"))
-            books.add(book)
             saveBooks()
-            android.widget.Toast.makeText(this, "تم استيراد الكتاب", android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(this, "تم استيراد ${uris.size} كتاب", android.widget.Toast.LENGTH_SHORT).show()
             showMainWithFilter("", "الكل")
         }
+    }
+
+    private fun exportBook(b: Book) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "*/*"
+            putExtra(Intent.EXTRA_STREAM, Uri.parse(b.path))
+            putExtra(Intent.EXTRA_SUBJECT, b.title)
+        }
+        startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
+    }
+
+    private fun exportAll() {
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(books.map { Uri.parse(it.path) }))
+            putExtra(Intent.EXTRA_SUBJECT, "مكتبة شيعتي")
+        }
+        startActivity(Intent.createChooser(intent, "تصدير كل الكتب"))
     }
 }

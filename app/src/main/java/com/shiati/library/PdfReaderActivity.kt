@@ -29,7 +29,7 @@ class PdfReaderActivity : AppCompatActivity() {
             renderer = PdfRenderer(pfd!!)
             pageCount = renderer!!.pageCount
         } catch (e: Exception) {
-            Toast.makeText(this, "لا يمكن فتح PDF: ${e.message}", Toast.LENGTH_LONG).show()
+            android.widget.Toast.makeText(this, "لا يمكن فتح PDF: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
             finish(); return
         }
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }

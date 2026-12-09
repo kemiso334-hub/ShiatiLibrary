@@ -28,6 +28,7 @@ import androidx.viewpager2.widget.ViewPager2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -520,7 +521,7 @@ class PdfReaderActivity : AppCompatActivity() {
             val r = 255 - (color shr 16 and 0xFF)
             val g = 255 - (color shr 8 and 0xFF)
             val b = 255 - (color and 0xFF)
-            pixels[i] = (color and 0xFF000000) or (r shl 16) or (g shl 8) or b
+            pixels[i] = (color and 0xFF000000.toInt()) or (r shl 16) or (g shl 8) or b
         }
         result.setPixels(pixels, 0, width, 0, 0, width, height)
         return result

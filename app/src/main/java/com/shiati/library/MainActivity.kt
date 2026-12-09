@@ -100,5 +100,3 @@ class MainActivity : AppCompatActivity() {
         }
     }
 }
-EOF
-echo done

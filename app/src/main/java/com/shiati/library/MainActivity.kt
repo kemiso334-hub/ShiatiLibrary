@@ -13,7 +13,9 @@ class MainActivity : AppCompatActivity() {
     private val books = mutableListOf<Book>()
     private lateinit var container: LinearLayout
     private var showDeleteMode = false
+    private var showExportMode = false
     private val selectedForDelete = mutableSetOf<Book>()
+    private val selectedForExport = mutableSetOf<Book>()
 
     data class Book(val title: String, val author: String, val category: String, val path: String, val format: String)
 
@@ -72,8 +74,12 @@ class MainActivity : AppCompatActivity() {
         container.addView(btnExportDb)
 
         val btnDeleteMode = Button(this).apply { text = if (showDeleteMode) "إلغاء الحذف" else "وضع الحذف" }
-        btnDeleteMode.setOnClickListener { showDeleteMode = !showDeleteMode; selectedForDelete.clear(); showMainWithFilter(q, cat) }
+        btnDeleteMode.setOnClickListener { showDeleteMode = !showDeleteMode; selectedForDelete.clear(); showExportMode = false; showMainWithFilter(q, cat) }
         container.addView(btnDeleteMode)
+
+        val btnExportMode = Button(this).apply { text = if (showExportMode) "إلغاء التصدير" else "وضع التصدير" }
+        btnExportMode.setOnClickListener { showExportMode = !showExportMode; selectedForExport.clear(); showDeleteMode = false; showMainWithFilter(q, cat) }
+        container.addView(btnExportMode)
 
         if (showDeleteMode) {
             val deleteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -99,6 +105,30 @@ class MainActivity : AppCompatActivity() {
             container.addView(deleteRow)
         }
 
+        if (showExportMode) {
+            val exportRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val btnSelectAllExport = Button(this).apply { text = "تحديد الكل" }
+            btnSelectAllExport.setOnClickListener {
+                selectedForExport.clear()
+                val filtered = books.filter { b ->
+                    (q.isBlank() || b.title.contains(q, true) || b.author.contains(q, true)) &&
+                    (cat == "الكل" || b.category == cat)
+                }
+                selectedForExport.addAll(filtered)
+                showMainWithFilter(q, cat)
+            }
+            exportRow.addView(btnSelectAllExport)
+            val btnExportSelected = Button(this).apply { text = "تصدير المحدد (${selectedForExport.size})" }
+            btnExportSelected.setOnClickListener {
+                selectedForExport.forEach { exportBook(it) }
+                selectedForExport.clear()
+                showExportMode = false
+                showMainWithFilter(q, cat)
+            }
+            exportRow.addView(btnExportSelected)
+            container.addView(exportRow)
+        }
+
         val btnImportDb = Button(this).apply { text = "استيراد قاعدة بيانات" }
         btnImportDb.setOnClickListener {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
@@ -117,6 +147,15 @@ class MainActivity : AppCompatActivity() {
                     isChecked = selectedForDelete.contains(b)
                     setOnCheckedChangeListener { _, isChecked ->
                         if (isChecked) selectedForDelete.add(b) else selectedForDelete.remove(b)
+                    }
+                }
+                card.addView(cb)
+            }
+            if (showExportMode) {
+                val cb = CheckBox(this).apply {
+                    isChecked = selectedForExport.contains(b)
+                    setOnCheckedChangeListener { _, isChecked ->
+                        if (isChecked) selectedForExport.add(b) else selectedForExport.remove(b)
                     }
                 }
                 card.addView(cb)
@@ -223,8 +262,31 @@ class MainActivity : AppCompatActivity() {
             contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { output -> input.copyTo(output) } }
             val db = android.database.sqlite.SQLiteDatabase.openDatabase(tmp.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY)
             val cursor = db.rawQuery("SELECT title,author,category,path,format FROM books", null)
+            val booksDir = File(filesDir, "Books")
+            booksDir.mkdirs()
             while (cursor.moveToNext()) {
-                val book = Book(cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getString(3), cursor.getString(4))
+                val title = cursor.getString(0)
+                val author = cursor.getString(1)
+                val category = cursor.getString(2)
+                val oldPath = cursor.getString(3)
+                val format = cursor.getString(4)
+                
+                var newPath = oldPath
+                // Try to copy PDF from old URI to local storage
+                if (format.equals("pdf", true) && oldPath.startsWith("content://")) {
+                    try {
+                        val oldUri = Uri.parse(oldPath)
+                        val destFile = File(booksDir, "${title.replace(" ", "_").replace("/", "_")}_${System.currentTimeMillis()}.pdf")
+                        contentResolver.openInputStream(Uri.parse(oldPath))?.use { input ->
+                            destFile.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        newPath = destFile.absolutePath
+                    } catch (e: Exception) {
+                        // Keep original path if copy fails
+                    }
+                }
+                
+                val book = Book(title, "", category, newPath, format)
                 books.add(book)
             }
             cursor.close(); db.close(); tmp.delete()

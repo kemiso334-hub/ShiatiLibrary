@@ -369,6 +369,7 @@ class PdfReaderActivity : AppCompatActivity() {
 
         scope.launch {
             for (i in 0 until pageCount) {
+              try {
                 val bitmap = rendererMutex.withLock {
                     val page = renderer!!.openPage(i)
                     val width = page.width
@@ -391,6 +392,9 @@ class PdfReaderActivity : AppCompatActivity() {
                     addPageToVerticalContainer(i, finalBitmap)
                     progressBar.progress = i + 1
                 }
+              } catch (e: Exception) {
+                Log.e("PdfReader", "Failed to render page $i (vertical)", e)
+              }
             }
             runOnUiThread {
                 isRendering = false
@@ -442,6 +446,7 @@ class PdfReaderActivity : AppCompatActivity() {
         container.removeAllViews()
 
         scope.launch {
+          try {
             val bitmap = rendererMutex.withLock {
                 val page = renderer!!.openPage(pageIndex)
                 val width = page.width
@@ -472,6 +477,9 @@ class PdfReaderActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 ))
             }
+          } catch (e: Exception) {
+            Log.e("PdfReader", "Failed to render single page $pageIndex", e)
+          }
         }
     }
 
@@ -480,7 +488,15 @@ class PdfReaderActivity : AppCompatActivity() {
         inner class PageViewHolder(view: View) : androidx.recyclerview.widget.RecyclerView.ViewHolder(view)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageViewHolder {
-            val frame = FrameLayout(parent.context)
+            val frame = FrameLayout(parent.context).apply {
+                // ViewPager2 REQUIRES pages to fill it entirely (MATCH_PARENT x MATCH_PARENT).
+                // Without this, LinearLayoutManager (via generated WRAP_CONTENT width params)
+                // throws IllegalStateException "Pages must fill the whole ViewPager2" during layout.
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
             val imageView = ZoomableImageView(parent.context).apply {
                 maxZoom = 4f
                 minZoom = 0.5f
@@ -505,8 +521,9 @@ class PdfReaderActivity : AppCompatActivity() {
 
             // Render page
             scope.launch {
-                if (renderer == null) return@launch
-                val bitmap = rendererMutex.withLock {
+                try {
+                    if (renderer == null) return@launch
+                    val bitmap = rendererMutex.withLock {
                     val page = renderer!!.openPage(position)
                     val width = page.width
                     val height = page.height
@@ -531,6 +548,9 @@ class PdfReaderActivity : AppCompatActivity() {
                         keysToRemove.forEach { pageRenderCache.remove(it) }
                     }
                     pageRenderCache[position] = finalBitmap
+                }
+                } catch (e: Exception) {
+                    Log.e("PdfReader", "Failed to render page $position", e)
                 }
             }
         }
@@ -912,23 +932,46 @@ class ZoomableImageView(context: Context) : androidx.appcompat.widget.AppCompatI
         }
     }
 
+    private var pendingBitmap: Bitmap? = null
+
     override fun setImageBitmap(bm: Bitmap?) {
         super.setImageBitmap(bm)
+        pendingBitmap = bm
         matrix.reset()
         currentScale = 1f
-        // Center the image
-        bm?.let { bitmap ->
-            val scale = minOf(
-                width.toFloat() / bitmap.width,
-                height.toFloat() / bitmap.height,
-                1f
-            )
-            matrix.postScale(scale, scale)
-            matrix.postTranslate(
-                (width - bitmap.width * scale) / 2f,
-                (height - bitmap.height * scale) / 2f
-            )
+        // Center now if layout size is known; otherwise onSizeChanged() centers
+        // once the view is laid out. (At bind time width/height are usually 0,
+        // which would otherwise produce a degenerate 0-scale matrix -> blank page.)
+        if (bm != null && width > 0 && height > 0) {
+            centerBitmap(bm)
         }
         setImageMatrix(matrix)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            val bm = pendingBitmap
+            if (bm != null && currentScale == 1f) {
+                centerBitmap(bm)
+                setImageMatrix(matrix)
+            }
+        }
+    }
+
+    private fun centerBitmap(bitmap: Bitmap) {
+        matrix.reset()
+        currentScale = 1f
+        val scale = minOf(
+            width.toFloat() / bitmap.width,
+            height.toFloat() / bitmap.height,
+            1f
+        )
+        matrix.postScale(scale, scale)
+        matrix.postTranslate(
+            (width - bitmap.width * scale) / 2f,
+            (height - bitmap.height * scale) / 2f
+        )
+        currentScale = scale
     }
 }

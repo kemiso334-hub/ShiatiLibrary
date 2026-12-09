@@ -9,7 +9,6 @@ composeBom = "2024.06.00"
 lifecycle = "2.8.0"
 viewpager2 = "1.1.0"
 kotlinxCoroutines = "1.8.1"
-recyclerview = "1.3.2"
 
 [libraries]
 core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -22,7 +21,7 @@ compose-material3 = { module = "androidx.compose.material3:material3" }
 lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
 viewpager2 = { module = "androidx.viewpager2:viewpager2", version.ref = "viewpager2" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
-recyclerview = { module = "androidx.recyclerview:recyclerview", version.ref = "recyclerview" }
+recyclerview = { module = "androidx.recyclerview:recyclerview", version.ref = "coreKtx" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

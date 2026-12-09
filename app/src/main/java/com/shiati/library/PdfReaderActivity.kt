@@ -28,7 +28,6 @@ import androidx.viewpager2.widget.ViewPager2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.cancel
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -66,7 +65,6 @@ class PdfReaderActivity : AppCompatActivity() {
     private lateinit var dotsContainer: LinearLayout
     private lateinit var contentFrame: FrameLayout
     private lateinit var singlePageContainer: FrameLayout
-    private var isDragging = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -251,7 +249,7 @@ class PdfReaderActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    Toast.makeText(this, "خطأ في فتح PDF: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@PdfReaderActivity, "خطأ في فتح PDF: ${e.message}", Toast.LENGTH_LONG).show()
                     finish()
                 }
                 Log.e("PdfReader", "Error opening PDF", e)
@@ -297,7 +295,7 @@ class PdfReaderActivity : AppCompatActivity() {
 
     private fun setupVerticalScroll() {
         verticalScrollView = android.widget.ScrollView(this).apply {
-            fillViewport = false
+            isFillViewport = false
             setOnTouchListener { _, event ->
                 handleVerticalTouch(event)
                 false
@@ -537,12 +535,16 @@ class PdfReaderActivity : AppCompatActivity() {
         // Will be updated by the current page's ZoomableImageView
     }
 
+    fun updateZoomIndicatorPublic(scale: Float) {
+        zoomIndicator.text = "${(scale * 100).toInt()}%"
+    }
+
     private fun updateDotsIndicator() {
         dotsContainer.removeAllViews()
 
         val maxDots = 10
         val startPage = if (pageCount <= maxDots) 0 else maxOf(0, currentPage - maxDots / 2)
-        val endPage = if (pageCount <= maxDots) pageCount else min(pageCount, startPage + maxDots)
+        val endPage = if (pageCount <= maxDots) pageCount else minOf(pageCount, startPage + maxDots)
 
         for (i in startPage until endPage) {
             val dot = View(this).apply {
@@ -690,6 +692,8 @@ class PdfReaderActivity : AppCompatActivity() {
         return false
     }
 
+    private var isDragging = false
+
     private fun restoreState() {
         when (readingMode) {
             0 -> {
@@ -828,7 +832,7 @@ class ZoomableImageView(context: Context) : androidx.appcompat.widget.AppCompatI
     }
 
     private fun checkBounds() {
-        val rect = RectF(0f, 0f, drawable?.intrinsicWidth ?: 0f, drawable?.intrinsicHeight ?: 0f)
+        val rect = RectF(0f, 0f, (drawable?.intrinsicWidth ?: 0).toFloat(), (drawable?.intrinsicHeight ?: 0).toFloat())
         matrix.mapRect(rect)
 
         val viewWidth = width.toFloat()
@@ -862,7 +866,7 @@ class ZoomableImageView(context: Context) : androidx.appcompat.widget.AppCompatI
 
     private fun updateZoomIndicator(scale: Float) {
         (context as? PdfReaderActivity)?.runOnUiThread {
-            (context as? PdfReaderActivity)?.zoomIndicator?.text = "${(scale * 100).toInt()}%"
+            (context as? PdfReaderActivity)?.updateZoomIndicatorPublic(scale)
         }
     }
 

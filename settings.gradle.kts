@@ -11,5 +11,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "QURAN-AL-KAMIL"
+rootProject.name = "ShiatiLibrary"
 include(":app")

@@ -1,4 +1,4 @@
-package com.quranalkamil.app
+package com.shiati.library
 
 import android.app.AlarmManager
 import android.app.NotificationChannel

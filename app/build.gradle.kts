@@ -4,10 +4,10 @@ plugins {
 }
 
 android {
-    namespace = "com.quranalkamil.app"
+    namespace = "com.shiati.library"
     compileSdk = 35
     defaultConfig {
-        applicationId = "com.quranalkamil.app"
+        applicationId = "com.shiati.library"
         minSdk = 26
         targetSdk = 35
         versionCode = 9

@@ -91,15 +91,21 @@ class MainActivity : AppCompatActivity() {
             btnOpen.setOnClickListener { openBook(b) }
             row.addView(btnOpen)
             val btnExport = Button(this).apply { text = "تصدير" }
-            btnExport.setOnClickListener { exportBook(b) }
+        btnExport.setOnClickListener {
+            try { exportBook(b) } catch (e: Exception) { android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
+        }
             row.addView(btnExport)
             val btnDelete = Button(this).apply { text = "حذف" }
             btnDelete.setOnClickListener {
-                android.app.AlertDialog.Builder(this).setTitle("حذف").setMessage("حذف ${b.title}؟").setPositiveButton("نعم") { _, _ ->
-                    books.remove(b)
-                    saveBooks()
-                    showMainWithFilter(q, cat)
-                }.setNegativeButton("لا", null).show()
+                try {
+                    android.app.AlertDialog.Builder(this).setTitle("حذف").setMessage("حذف ${b.title}؟").setPositiveButton("نعم") { _, _ ->
+                        books.remove(b)
+                        saveBooks()
+                        showMainWithFilter(q, cat)
+                    }.setNegativeButton("لا", null).show()
+                } catch (e: Exception) {
+                    android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
+                }
             }
             row.addView(btnDelete)
             card.addView(row)
@@ -126,6 +132,7 @@ class MainActivity : AppCompatActivity() {
             type = "*/*"
             putExtra(Intent.EXTRA_STREAM, android.net.Uri.parse(b.path))
             putExtra(Intent.EXTRA_SUBJECT, b.title)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
     }

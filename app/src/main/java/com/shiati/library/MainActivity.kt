@@ -14,6 +14,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var container: LinearLayout
     private var showDeleteMode = false
     private val selectedForDelete = mutableSetOf<Book>()
+    private var pendingRelink: Book? = null
 
     data class Book(val title: String, val author: String, val category: String, val path: String, val format: String)
 
@@ -154,16 +155,60 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openBook(b: Book) {
-        if (b.format.equals("pdf", true)) {
-            val intent = Intent(this, PdfReaderActivity::class.java).apply { putExtra("path", b.path) }
-            startActivity(intent)
-        } else {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(android.net.Uri.parse(b.path), "*/*")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // If the stored URI lost its permission (books imported before persistable
+        // grants were taken), offer to re-link the file instead of crashing.
+        // The book record itself is always preserved.
+        if (b.path.startsWith("content://") || b.path.startsWith("file://")) {
+            try {
+                contentResolver.openFileDescriptor(Uri.parse(b.path), "r")?.close()
+            } catch (e: SecurityException) {
+                showRelinkDialog(b)
+                return
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(this, "لا يمكن الوصول إلى الملف: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                return
             }
-            startActivity(intent)
         }
+        if (b.format.equals("pdf", true)) {
+            try {
+                val intent = Intent(this, PdfReaderActivity::class.java).apply { putExtra("path", b.path) }
+                startActivity(intent)
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(this, "فشل فتح الملف: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+            }
+        } else {
+            try {
+                val mime = when (b.format.lowercase()) {
+                    "doc" -> "application/msword"
+                    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    else -> "*/*"
+                }
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(b.path), mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(intent)
+            } catch (e: SecurityException) {
+                showRelinkDialog(b)
+            } catch (e: android.content.ActivityNotFoundException) {
+                android.widget.Toast.makeText(this, "لا يوجد تطبيق لفتح هذا النوع من الملفات", android.widget.Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(this, "فشل فتح الملف: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun showRelinkDialog(b: Book) {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("انتهت صلاحية الوصول إلى الملف")
+            .setMessage("فقد التطبيق صلاحية الوصول إلى ملف \"${b.title}\". بيانات الكتاب محفوظة كما هي — يمكنك إعادة تحديد الملف لربطه بالكتاب من جديد.")
+            .setPositiveButton("إعادة تحديد الملف") { _, _ ->
+                pendingRelink = b
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
+                startActivityForResult(intent, 1003)
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
     }
 
     private fun exportBook(b: Book) {
@@ -328,7 +373,13 @@ class MainActivity : AppCompatActivity() {
             val uris = mutableListOf<Uri>()
             data?.data?.let { uris.add(it) }
             data?.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
+            // Persist the picker grants (respecting the flags the picker returned)
+            // so imported books stay accessible after reboot/process death.
+            val persistFlags = (data?.flags ?: 0) and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             uris.forEach { uri ->
+                if (persistFlags != 0) {
+                    try { contentResolver.takePersistableUriPermission(uri, persistFlags) } catch (e: Exception) { /* provider refused persistable grant; temporary grant still applies this session */ }
+                }
                 var name = uri.lastPathSegment ?: "كتاب"
                 contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                     if (cursor.moveToFirst()) {
@@ -346,6 +397,34 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == 1002 && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             importDb(uri)
+        }
+        if (requestCode == 1003 && resultCode == RESULT_OK) {
+            // Re-link an existing book whose URI permission expired.
+            // Only the file path is updated; title/author/category are preserved.
+            val uri = data?.data
+            val target = pendingRelink
+            pendingRelink = null
+            if (uri != null && target != null) {
+                val persistFlags = (data?.flags ?: 0) and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                if (persistFlags != 0) {
+                    try { contentResolver.takePersistableUriPermission(uri, persistFlags) } catch (e: Exception) { }
+                }
+                var pickedName: String? = null
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) pickedName = cursor.getString(idx)
+                    }
+                }
+                val idx = books.indexOf(target)
+                if (idx >= 0) {
+                    val newFormat = pickedName?.substringAfterLast('.', null) ?: target.format
+                    books[idx] = target.copy(path = uri.toString(), format = newFormat)
+                    saveBooks()
+                    android.widget.Toast.makeText(this, "تم ربط الملف بالكتاب بنجاح", android.widget.Toast.LENGTH_SHORT).show()
+                    showMainWithFilter("", "الكل")
+                }
+            }
         }
     }
 }

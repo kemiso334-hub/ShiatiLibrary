@@ -161,6 +161,15 @@ class MainActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
     }
 
+    private fun exportBook(b: Book) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "*/*"
+            putExtra(Intent.EXTRA_STREAM, android.net.Uri.parse(b.path))
+            putExtra(Intent.EXTRA_SUBJECT, b.title)
+        }
+        startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
+    }
+
     private fun exportDb() {
         val dbFile = File(filesDir, "shiati_library.db")
         val db = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile.path, null)

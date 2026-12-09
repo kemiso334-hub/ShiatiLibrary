@@ -145,7 +145,14 @@ class MainActivity : AppCompatActivity() {
             importDb(uri)
         }
 
-    private fun exportBook(b: Book) {
+    private fun exportAll() {
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(books.map { Uri.parse(it.path) }))
+            putExtra(Intent.EXTRA_SUBJECT, "مكتبة شيعتي")
+        }
+        startActivity(Intent.createChooser(intent, "تصدير كل الكتب"))
+    }
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "*/*"
             putExtra(Intent.EXTRA_STREAM, Uri.parse(b.path))

@@ -29,6 +29,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -66,6 +68,8 @@ class PdfReaderActivity : AppCompatActivity() {
     private lateinit var dotsContainer: LinearLayout
     private lateinit var contentFrame: FrameLayout
     private lateinit var singlePageContainer: FrameLayout
+    private lateinit var rootView: FrameLayout
+    private val rendererMutex = Mutex()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -86,11 +90,11 @@ class PdfReaderActivity : AppCompatActivity() {
     }
 
     private fun setupUI() {
-        val root = FrameLayout(this)
+        rootView = FrameLayout(this)
 
         // Main content area
         contentFrame = FrameLayout(this)
-        root.addView(contentFrame, FrameLayout.LayoutParams(
+        rootView.addView(contentFrame, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
@@ -156,7 +160,7 @@ class PdfReaderActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { gravity = android.view.Gravity.TOP }
-        root.addView(toolbar, toolbarParams)
+        rootView.addView(toolbar, toolbarParams)
 
         // Progress bar (bottom)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -169,7 +173,7 @@ class PdfReaderActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { gravity = android.view.Gravity.BOTTOM }
-        root.addView(progressBar, progressParams)
+        rootView.addView(progressBar, progressParams)
 
         // Page indicator dots (bottom center)
         dotsContainer = LinearLayout(this).apply {
@@ -181,9 +185,9 @@ class PdfReaderActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL }
-        root.addView(dotsContainer, dotsParams)
+        rootView.addView(dotsContainer, dotsParams)
 
-        setContentView(root)
+        setContentView(rootView)
         applyTheme()
         updateDotsIndicator()
     }
@@ -193,7 +197,9 @@ class PdfReaderActivity : AppCompatActivity() {
         val textColor = if (nightMode) 0xFFFFFFFF.toInt() else 0xFF1A1A1A.toInt()
         val toolbarBg = if (nightMode) 0xCC333333.toInt() else 0xCC000000.toInt()
 
-        findViewById<FrameLayout>(android.R.id.content).setBackgroundColor(bgColor)
+        if (::rootView.isInitialized) {
+            rootView.setBackgroundColor(bgColor)
+        }
         toolbar.setBackgroundColor(toolbarBg)
         pageIndicator.setTextColor(textColor)
         zoomIndicator.setTextColor(textColor)
@@ -231,14 +237,36 @@ class PdfReaderActivity : AppCompatActivity() {
     private fun openPdf() {
         scope.launch {
             try {
-                val file = File(filePath)
-                if (!file.exists()) {
-                    // Try content URI
-                    val uri = Uri.parse(filePath)
-                    pfd = contentResolver.openFileDescriptor(uri, "r")
-                } else {
-                    pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                pfd = when {
+                    filePath.startsWith("content://") -> {
+                        val uri = Uri.parse(filePath)
+                        contentResolver.openFileDescriptor(uri, "r")
+                    }
+                    filePath.startsWith("file://") -> {
+                        val uri = Uri.parse(filePath)
+                        contentResolver.openFileDescriptor(uri, "r")
+                    }
+                    else -> {
+                        val file = File(filePath)
+                        if (file.exists()) {
+                            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                        } else {
+                            // Try as URI fallback
+                            try {
+                                val uri = Uri.parse(filePath)
+                                contentResolver.openFileDescriptor(uri, "r")
+                            } catch (e: Exception) {
+                                Log.e("PdfReader", "Failed to open as URI fallback", e)
+                                null
+                            }
+                        }
+                    }
                 }
+                
+                if (pfd == null) {
+                    throw IllegalStateException("Failed to open PDF file: $filePath")
+                }
+                
                 renderer = PdfRenderer(pfd!!)
                 pageCount = renderer!!.pageCount
 
@@ -341,17 +369,20 @@ class PdfReaderActivity : AppCompatActivity() {
 
         scope.launch {
             for (i in 0 until pageCount) {
-                val page = renderer!!.openPage(i)
-                val width = page.width
-                val height = page.height
-                val scale = calculateOptimalScale(width, height)
-                val bitmap = Bitmap.createBitmap(
-                    (width * scale).toInt(),
-                    (height * scale).toInt(),
-                    Bitmap.Config.ARGB_8888
-                )
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
+                val bitmap = rendererMutex.withLock {
+                    val page = renderer!!.openPage(i)
+                    val width = page.width
+                    val height = page.height
+                    val scale = calculateOptimalScale(width, height)
+                    val bmp = Bitmap.createBitmap(
+                        (width * scale).toInt(),
+                        (height * scale).toInt(),
+                        Bitmap.Config.ARGB_8888
+                    )
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+                    bmp
+                }
 
                 // Apply night mode filter if needed
                 val finalBitmap = if (nightMode) applyNightModeFilter(bitmap) else bitmap
@@ -411,17 +442,20 @@ class PdfReaderActivity : AppCompatActivity() {
         container.removeAllViews()
 
         scope.launch {
-            val page = renderer!!.openPage(pageIndex)
-            val width = page.width
-            val height = page.height
-            val scale = calculateOptimalScale(width, height)
-            val bitmap = Bitmap.createBitmap(
-                (width * scale).toInt(),
-                (height * scale).toInt(),
-                Bitmap.Config.ARGB_8888
-            )
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            page.close()
+            val bitmap = rendererMutex.withLock {
+                val page = renderer!!.openPage(pageIndex)
+                val width = page.width
+                val height = page.height
+                val scale = calculateOptimalScale(width, height)
+                val bmp = Bitmap.createBitmap(
+                    (width * scale).toInt(),
+                    (height * scale).toInt(),
+                    Bitmap.Config.ARGB_8888
+                )
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close()
+                bmp
+            }
 
             val finalBitmap = if (nightMode) applyNightModeFilter(bitmap) else bitmap
 
@@ -472,17 +506,20 @@ class PdfReaderActivity : AppCompatActivity() {
             // Render page
             scope.launch {
                 if (renderer == null) return@launch
-                val page = renderer!!.openPage(position)
-                val width = page.width
-                val height = page.height
-                val scale = calculateOptimalScale(width, height)
-                val bitmap = Bitmap.createBitmap(
-                    (width * scale).toInt(),
-                    (height * scale).toInt(),
-                    Bitmap.Config.ARGB_8888
-                )
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
+                val bitmap = rendererMutex.withLock {
+                    val page = renderer!!.openPage(position)
+                    val width = page.width
+                    val height = page.height
+                    val scale = calculateOptimalScale(width, height)
+                    val bmp = Bitmap.createBitmap(
+                        (width * scale).toInt(),
+                        (height * scale).toInt(),
+                        Bitmap.Config.ARGB_8888
+                    )
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+                    bmp
+                }
 
                 val finalBitmap = if (nightMode) applyNightModeFilter(bitmap) else bitmap
 

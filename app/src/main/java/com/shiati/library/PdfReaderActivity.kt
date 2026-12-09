@@ -66,6 +66,7 @@ class PdfReaderActivity : AppCompatActivity() {
     private lateinit var dotsContainer: LinearLayout
     private lateinit var contentFrame: FrameLayout
     private lateinit var singlePageContainer: FrameLayout
+    private var isDragging = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -688,8 +689,6 @@ class PdfReaderActivity : AppCompatActivity() {
         }
         return false
     }
-
-    private var isDragging = false
 
     private fun restoreState() {
         when (readingMode) {

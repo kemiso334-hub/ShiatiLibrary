@@ -1,26 +1,29 @@
 package com.shiati.library
 
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.PointF
 import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
+import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.util.Log
-import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
 import androidx.viewpager2.widget.ViewPager2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,356 +38,851 @@ class PdfReaderActivity : AppCompatActivity() {
     private var pageCount = 0
     private var currentPage = 0
     private var nightMode = false
-    private var readingMode = 0 // 0 = horizontal, 1 = vertical
+    private var readingMode = 0 // 0 = horizontal (pager), 1 = vertical (scroll), 2 = single page
     private lateinit var viewPager: ViewPager2
+    private lateinit var verticalScrollView: android.widget.ScrollView
+    private lateinit var verticalContainer: LinearLayout
     private lateinit var pageIndicator: TextView
     private lateinit var toolbar: LinearLayout
     private lateinit var progressBar: ProgressBar
+    private lateinit var zoomIndicator: TextView
+    private lateinit var modeButton: Button
+    private lateinit var nightButton: Button
+    private lateinit var shareButton: Button
+    private lateinit var closeButton: Button
     private var isToolbarVisible = true
-    private var gestureDetector: GestureDetector? = null
     private val executor = Executors.newSingleThreadExecutor()
     private val scope = CoroutineScope(Dispatchers.IO)
+    private var filePath: String = ""
+    private var fileName: String = ""
+    private lateinit var prefs: SharedPreferences
+    private var lastZoom = 1f
+    private var lastScrollY = 0
+    private var toolbarHideRunnable: Runnable? = null
+    private val pageRenderCache = mutableMapOf<Int, Bitmap>()
+    private val maxCacheSize = 5
+    private var isRendering = false
+    private lateinit var dotsContainer: LinearLayout
+    private lateinit var contentFrame: FrameLayout
+    private lateinit var singlePageContainer: FrameLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val path = intent.getStringExtra("path") ?: run { finish(); return }
-        val uri = android.net.Uri.parse(path)
-        nightMode = intent.getBooleanExtra("nightMode", false)
-        readingMode = intent.getIntExtra("readingMode", 0)
-        currentPage = intent.getIntExtra("currentPage", 0)
+        prefs = getSharedPreferences("pdf_reader_prefs", Context.MODE_PRIVATE)
+        nightMode = prefs.getBoolean("night_mode", false)
+        readingMode = prefs.getInt("reading_mode", 0)
 
-        try {
-            pfd = contentResolver.openFileDescriptor(uri, "r")
-            renderer = PdfRenderer(pfd!!)
-            pageCount = renderer!!.pageCount
-        } catch (e: Exception) {
-            android.widget.Toast.makeText(this, "لا يمكن فتح PDF: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
-            finish(); return
-        }
+        filePath = intent.getStringExtra("path") ?: return
+        fileName = intent.getStringExtra("name") ?: File(filePath).name
 
-        setContentView(createReaderView())
-        setupViewPager()
-        setupGestures()
-        loadState()
+        // Restore state
+        currentPage = prefs.getInt("last_page_${filePath.hashCode()}", 0)
+        lastZoom = prefs.getFloat("last_zoom_${filePath.hashCode()}", 1f)
+        lastScrollY = prefs.getInt("last_scroll_${filePath.hashCode()}", 0)
+
+        setupUI()
+        openPdf()
     }
 
-    private fun createReaderView(): View {
+    private fun setupUI() {
         val root = FrameLayout(this)
-        
-        // Main content
-        val viewPager = ViewPager2(this).apply { id = View.generateViewId() }
-        this.viewPager = viewPager
-        root.addView(viewPager, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Progress bar
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            visibility = View.GONE
-            max = 100
-        }
-        val progressParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4))
-        progressParams.gravity = android.view.Gravity.TOP
-        root.addView(progressBar, progressParams)
+        // Main content area
+        contentFrame = FrameLayout(this)
+        root.addView(contentFrame, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
 
-        // Toolbar
+        // Toolbar (top)
         toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            padding = dp(16)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
             gravity = android.view.Gravity.CENTER_VERTICAL
             setBackgroundColor(android.graphics.Color.parseColor("#CC000000"))
             visibility = View.VISIBLE
         }
-        val btnClose = Button(this).apply { text = "✕"; setOnClickListener { finish() } }
-        val pageInfo = TextView(this).apply {
-            id = View.generateViewId()
-            this@PdfReaderActivity.pageInfo = this
-            text = "1 / $pageCount"
-            textColor = android.graphics.Color.WHITE
+
+        closeButton = Button(this).apply {
+            text = "✕"
+            setTextColor(android.graphics.Color.WHITE)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setOnClickListener { finish() }
+        }
+        toolbar.addView(closeButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+
+        pageIndicator = TextView(this).apply {
+            text = "1 / 1"
             textSize = 16f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setTextColor(android.graphics.Color.WHITE)
             gravity = android.view.Gravity.CENTER
         }
-        val btnNight = Button(this).apply { text = "🌙"; setOnClickListener { toggleNightMode() } }
-        val btnMode = Button(this).apply { text = "↔"; setOnClickListener { toggleReadingMode() } }
-        val btnZoomIn = Button(this).apply { text = "🔍+"; setOnClickListener { zoomCurrentPage(1.25f) } }
-        val btnZoomOut = Button(this).apply { text = "🔍-"; setOnClickListener { zoomCurrentPage(0.8f) } }
-        toolbar.addView(btnClose)
-        toolbar.addView(pageInfo)
-        toolbar.addView(btnNight)
-        toolbar.addView(btnMode)
-        toolbar.addView(btnZoomIn)
-        toolbar.addView(btnZoomOut)
-        
-        val toolbarParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        toolbarParams.gravity = android.view.Gravity.TOP
+        toolbar.addView(pageIndicator, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        zoomIndicator = TextView(this).apply {
+            text = "100%"
+            textSize = 14f
+            setTextColor(android.graphics.Color.WHITE)
+            setPadding(dp(12), 0, dp(12), 0)
+        }
+        toolbar.addView(zoomIndicator)
+
+        modeButton = Button(this).apply {
+            text = when (readingMode) { 0 -> "📖" 1 -> "📜" 2 -> "📄" else -> "📖" }
+            setTextColor(android.graphics.Color.WHITE)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setOnClickListener { cycleReadingMode() }
+        }
+        toolbar.addView(modeButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+
+        nightButton = Button(this).apply {
+            text = if (nightMode) "☀️" else "🌙"
+            setTextColor(android.graphics.Color.WHITE)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setOnClickListener { toggleNightMode() }
+        }
+        toolbar.addView(nightButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+
+        shareButton = Button(this).apply {
+            text = "⤴️"
+            setTextColor(android.graphics.Color.WHITE)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setOnClickListener { sharePdf() }
+        }
+        toolbar.addView(shareButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+
+        val toolbarParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = android.view.Gravity.TOP }
         root.addView(toolbar, toolbarParams)
 
-        // Page indicator
-        val indicatorLayout = LinearLayout(this).apply {
+        // Progress bar (bottom)
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            setPadding(dp(24), 0, dp(24), dp(24))
+        }
+        val progressParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = android.view.Gravity.BOTTOM }
+        root.addView(progressBar, progressParams)
+
+        // Page indicator dots (bottom center)
+        dotsContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_HORIZONTAL
-            padding = dp(16)
+            setPadding(0, 0, 0, dp(8))
         }
-        val indicatorParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        indicatorParams.gravity = android.view.Gravity.BOTTOM
-        root.addView(indicatorLayout, indicatorParams)
+        val dotsParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL }
+        root.addView(dotsContainer, dotsParams)
 
-        return root
+        setContentView(root)
+        applyTheme()
+        updateDotsIndicator()
     }
 
-    private fun setupViewPager() {
-        viewPager.orientation = if (readingMode == 0) ViewPager2.ORIENTATION_HORIZONTAL else ViewPager2.ORIENTATION_VERTICAL
-        viewPager.adapter = PdfPagerAdapter()
-        viewPager.currentItem = currentPage
-        viewPager.offscreenPageLimit = 2
-        
+    private fun applyTheme() {
+        val bgColor = if (nightMode) 0xFF1A1A1A.toInt() else 0xFFF5F0E8.toInt()
+        val textColor = if (nightMode) 0xFFFFFFFF.toInt() else 0xFF1A1A1A.toInt()
+        val toolbarBg = if (nightMode) 0xCC333333.toInt() else 0xCC000000.toInt()
+
+        findViewById<FrameLayout>(android.R.id.content).setBackgroundColor(bgColor)
+        toolbar.setBackgroundColor(toolbarBg)
+        pageIndicator.setTextColor(textColor)
+        zoomIndicator.setTextColor(textColor)
+        closeButton.setTextColor(if (nightMode) 0xFFFFFFFF.toInt() else 0xFFFFFFFF.toInt())
+        modeButton.setTextColor(if (nightMode) 0xFFFFFFFF.toInt() else 0xFFFFFFFF.toInt())
+        nightButton.setTextColor(if (nightMode) 0xFFFFFFFF.toInt() else 0xFFFFFFFF.toInt())
+        shareButton.setTextColor(if (nightMode) 0xFFFFFFFF.toInt() else 0xFFFFFFFF.toInt())
+
+        // Update page views if they exist
+        updatePageViewsTheme()
+    }
+
+    private fun updatePageViewsTheme() {
+        if (readingMode == 1) {
+            // Vertical scroll mode
+            for (i in 0 until verticalContainer.childCount) {
+                val child = verticalContainer.getChildAt(i)
+                if (child is FrameLayout) {
+                    for (j in 0 until child.childCount) {
+                        val grandChild = child.getChildAt(j)
+                        if (grandChild is LinearLayout) {
+                            for (k in 0 until grandChild.childCount) {
+                                val view = grandChild.getChildAt(k)
+                                if (view is ZoomableImageView) {
+                                    view.setNightMode(nightMode)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun openPdf() {
+        scope.launch {
+            try {
+                val file = File(filePath)
+                if (!file.exists()) {
+                    // Try content URI
+                    val uri = Uri.parse(filePath)
+                    pfd = contentResolver.openFileDescriptor(uri, "r")
+                } else {
+                    pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+                renderer = PdfRenderer(pfd!!)
+                pageCount = renderer!!.pageCount
+
+                runOnUiThread {
+                    updatePageIndicator()
+                    setupReadingMode()
+                    restoreState()
+                    startToolbarAutoHide()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "خطأ في فتح PDF: ${e.message}", Toast.LENGTH_LONG).show()
+                    finish()
+                }
+                Log.e("PdfReader", "Error opening PDF", e)
+            }
+        }
+    }
+
+    private fun setupReadingMode() {
+        contentFrame.removeAllViews()
+
+        when (readingMode) {
+            0 -> setupHorizontalPager()
+            1 -> setupVerticalScroll()
+            2 -> setupSinglePage()
+        }
+    }
+
+    private fun setupHorizontalPager() {
+        viewPager = ViewPager2(this).apply {
+            orientation = ViewPager2.ORIENTATION_HORIZONTAL
+            offscreenPageLimit = 2
+        }
+
+        val adapter = PdfPagerAdapter()
+        viewPager.adapter = adapter
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
                 currentPage = position
-                updatePageInfo()
+                updatePageIndicator()
+                updateZoomIndicator()
                 saveState()
             }
         })
-        updatePageInfo()
+
+        contentFrame.addView(viewPager, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        // Set current page without animation initially
+        viewPager.setCurrentItem(currentPage, false)
     }
 
-    private inner class PdfPagerAdapter : androidx.recyclerview.widget.RecyclerView.Adapter<PageViewHolder>() {
+    private fun setupVerticalScroll() {
+        verticalScrollView = android.widget.ScrollView(this).apply {
+            fillViewport = false
+            setOnTouchListener { _, event ->
+                handleVerticalTouch(event)
+                false
+            }
+        }
+
+        verticalContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        // Pre-render all pages for vertical scroll
+        renderAllPagesVertical()
+
+        verticalScrollView.addView(verticalContainer)
+        contentFrame.addView(verticalScrollView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        // Restore scroll position
+        verticalScrollView.post {
+            verticalScrollView.scrollTo(0, lastScrollY)
+        }
+    }
+
+    private fun setupSinglePage() {
+        singlePageContainer = FrameLayout(this)
+        contentFrame.addView(singlePageContainer, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        renderSinglePage(singlePageContainer, currentPage)
+    }
+
+    private fun renderAllPagesVertical() {
+        if (renderer == null) return
+        isRendering = true
+        progressBar.visibility = View.VISIBLE
+        progressBar.max = pageCount
+        progressBar.progress = 0
+
+        scope.launch {
+            for (i in 0 until pageCount) {
+                val page = renderer!!.openPage(i)
+                val width = page.width
+                val height = page.height
+                val scale = calculateOptimalScale(width, height)
+                val bitmap = Bitmap.createBitmap(
+                    (width * scale).toInt(),
+                    (height * scale).toInt(),
+                    Bitmap.Config.ARGB_8888
+                )
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close()
+
+                // Apply night mode filter if needed
+                val finalBitmap = if (nightMode) applyNightModeFilter(bitmap) else bitmap
+
+                runOnUiThread {
+                    addPageToVerticalContainer(i, finalBitmap)
+                    progressBar.progress = i + 1
+                }
+            }
+            runOnUiThread {
+                isRendering = false
+                progressBar.visibility = View.GONE
+                updateDotsIndicator()
+            }
+        }
+    }
+
+    private fun addPageToVerticalContainer(pageIndex: Int, bitmap: Bitmap) {
+        val pageFrame = FrameLayout(this).apply {
+            setPadding(0, 0, 0, dp(24))
+            tag = pageIndex
+        }
+
+        val imageView = ZoomableImageView(this).apply {
+            setImageBitmap(bitmap)
+            setNightMode(nightMode)
+            maxZoom = 4f
+            minZoom = 0.5f
+            setOnTapListener { toggleToolbar() }
+        }
+
+        val pageLabel = TextView(this).apply {
+            text = "${pageIndex + 1} / $pageCount"
+            textSize = 12f
+            setTextColor(if (nightMode) 0xFFCCCCCC.toInt() else 0xFF666666.toInt())
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
+        }
+
+        val pageLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+        }
+        pageLayout.addView(imageView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        pageLayout.addView(pageLabel)
+
+        pageFrame.addView(pageLayout)
+        verticalContainer.addView(pageFrame)
+    }
+
+    private fun renderSinglePage(container: FrameLayout, pageIndex: Int) {
+        if (renderer == null || pageIndex < 0 || pageIndex >= pageCount) return
+
+        container.removeAllViews()
+
+        scope.launch {
+            val page = renderer!!.openPage(pageIndex)
+            val width = page.width
+            val height = page.height
+            val scale = calculateOptimalScale(width, height)
+            val bitmap = Bitmap.createBitmap(
+                (width * scale).toInt(),
+                (height * scale).toInt(),
+                Bitmap.Config.ARGB_8888
+            )
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            page.close()
+
+            val finalBitmap = if (nightMode) applyNightModeFilter(bitmap) else bitmap
+
+            runOnUiThread {
+                val imageView = ZoomableImageView(this@PdfReaderActivity).apply {
+                    setImageBitmap(finalBitmap)
+                    setNightMode(nightMode)
+                    maxZoom = 4f
+                    minZoom = 0.5f
+                    setOnTapListener { toggleToolbar() }
+                }
+                container.addView(imageView, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                ))
+            }
+        }
+    }
+
+    private inner class PdfPagerAdapter : androidx.recyclerview.widget.RecyclerView.Adapter<PdfPagerAdapter.PageViewHolder>() {
+
+        inner class PageViewHolder(view: View) : androidx.recyclerview.widget.RecyclerView.ViewHolder(view)
+
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageViewHolder {
-            val zoomImageView = TouchImageView(PdfReaderActivity.this)
-            zoomImageView.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            zoomImageView.scaleType = ImageView.ScaleType.MATRIX
-            zoomImageView.setOnClickListener { toggleToolbar() }
-            return PageViewHolder(zoomImageView)
+            val frame = FrameLayout(parent.context)
+            val imageView = ZoomableImageView(parent.context).apply {
+                maxZoom = 4f
+                minZoom = 0.5f
+                setOnTapListener { toggleToolbar() }
+            }
+            frame.addView(imageView, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            return PageViewHolder(frame)
         }
 
         override fun onBindViewHolder(holder: PageViewHolder, position: Int) {
-            holder.bind(position)
+            val frame = holder.itemView as FrameLayout
+            val imageView = frame.getChildAt(0) as ZoomableImageView
+
+            // Check cache first
+            pageRenderCache[position]?.let { cached ->
+                imageView.setImageBitmap(cached)
+                return
+            }
+
+            // Render page
+            scope.launch {
+                if (renderer == null) return@launch
+                val page = renderer!!.openPage(position)
+                val width = page.width
+                val height = page.height
+                val scale = calculateOptimalScale(width, height)
+                val bitmap = Bitmap.createBitmap(
+                    (width * scale).toInt(),
+                    (height * scale).toInt(),
+                    Bitmap.Config.ARGB_8888
+                )
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close()
+
+                val finalBitmap = if (nightMode) applyNightModeFilter(bitmap) else bitmap
+
+                runOnUiThread {
+                    imageView.setImageBitmap(finalBitmap)
+                    // Cache management
+                    if (pageRenderCache.size >= maxCacheSize) {
+                        val keysToRemove = pageRenderCache.keys.take(pageRenderCache.size - maxCacheSize + 1).toList()
+                        keysToRemove.forEach { pageRenderCache.remove(it) }
+                    }
+                    pageRenderCache[position] = finalBitmap
+                }
+            }
         }
 
         override fun getItemCount(): Int = pageCount
     }
 
-    private inner class PageViewHolder(view: View) : androidx.recyclerview.widget.RecyclerView.ViewHolder(view) {
-        private val imageView: TouchImageView = view as TouchImageView
-        private var currentPage = -1
-        private var renderJob: kotlinx.coroutines.Job? = null
+    private fun calculateOptimalScale(pageWidth: Int, pageHeight: Int): Float {
+        val screenWidth = resources.displayMetrics.widthPixels.toFloat()
+        val screenHeight = resources.displayMetrics.heightPixels.toFloat()
+        val padding = dp(32).toFloat()
+        val maxWidth = screenWidth - padding
+        val maxHeight = screenHeight - padding - toolbar.height.toFloat() - progressBar.height.toFloat() - dp(50).toFloat()
+        return minOf(maxWidth / pageWidth, maxHeight / pageHeight, 2f)
+    }
 
-        fun bind(page: Int) {
-            currentPage = page
-            imageView.resetZoom()
-            renderJob?.cancel()
-            scope.launch {
-                val bitmap = renderPageBitmap(page)
-                withContext(Dispatchers.Main) {
-                    imageView.setImageBitmap(bitmap)
+    private fun applyNightModeFilter(bitmap: Bitmap): Bitmap {
+        val result = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val width = result.width
+        val height = result.height
+        val pixels = IntArray(width * height)
+        result.getPixels(pixels, 0, width, 0, 0, width, height)
+        for (i in pixels.indices) {
+            val color = pixels[i]
+            val r = 255 - (color shr 16 and 0xFF)
+            val g = 255 - (color shr 8 and 0xFF)
+            val b = 255 - (color and 0xFF)
+            pixels[i] = (color and 0xFF000000) or (r shl 16) or (g shl 8) or b
+        }
+        result.setPixels(pixels, 0, width, 0, 0, width, height)
+        return result
+    }
+
+    private fun updatePageIndicator() {
+        pageIndicator.text = "${currentPage + 1} / $pageCount"
+        updateDotsIndicator()
+    }
+
+    private fun updateZoomIndicator() {
+        // Will be updated by the current page's ZoomableImageView
+    }
+
+    private fun updateDotsIndicator() {
+        dotsContainer.removeAllViews()
+
+        val maxDots = 10
+        val startPage = if (pageCount <= maxDots) 0 else maxOf(0, currentPage - maxDots / 2)
+        val endPage = if (pageCount <= maxDots) pageCount else min(pageCount, startPage + maxDots)
+
+        for (i in startPage until endPage) {
+            val dot = View(this).apply {
+                val size = if (i == currentPage) dp(10) else dp(8)
+                layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                    setMargins(dp(4), 0, dp(4), 0)
+                }
+                setBackgroundResource(if (i == currentPage) R.drawable.dot_active else R.drawable.dot_inactive)
+                setOnClickListener {
+                    navigateToPage(i)
                 }
             }
+            dotsContainer.addView(dot)
         }
+    }
 
-        private fun renderPageBitmap(page: Int): Bitmap? {
-            return try {
-                val renderer = PdfReaderActivity.this.renderer ?: return@launch null
-                val page = renderer.openPage(page)
-                val width = page.width
-                val height = page.height
-                val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
-                bmp
-            } catch (e: Exception) {
-                null
+    private fun navigateToPage(page: Int) {
+        currentPage = page
+        when (readingMode) {
+            0 -> {
+                viewPager.setCurrentItem(page, true)
+            }
+            1 -> {
+                val targetView = verticalContainer.getChildAt(page)
+                if (targetView != null) {
+                    verticalScrollView.smoothScrollTo(0, targetView.top)
+                }
+            }
+            2 -> {
+                renderSinglePage(singlePageContainer, page)
             }
         }
+        updatePageIndicator()
+        saveState()
     }
 
-    private class PageViewHolder(view: View) : androidx.recyclerview.widget.RecyclerView.ViewHolder(view)
-
-    private fun updatePageInfo() {
-        pageInfo.text = "${currentPage + 1} / $pageCount"
-    }
-
-    private fun toggleToolbar() {
-        isToolbarVisible = !isToolbarVisible
-        toolbar.animate().alpha(if (isToolbarVisible) 1f else 0f).duration = 200
+    private fun cycleReadingMode() {
+        readingMode = (readingMode + 1) % 3
+        modeButton.text = when (readingMode) { 0 -> "📖" 1 -> "📜" 2 -> "📄" else -> "📖" }
+        setupReadingMode()
+        updatePageIndicator()
+        saveState()
+        Toast.makeText(this, when (readingMode) {
+            0 -> "وضع أفقي (تنقل بالصفحات)"
+            1 -> "وضع عمودي (تمرير مستمر)"
+            2 -> "صفحة واحدة"
+            else -> ""
+        }, Toast.LENGTH_SHORT).show()
     }
 
     private fun toggleNightMode() {
         nightMode = !nightMode
-        viewPager.adapter?.notifyDataSetChanged()
-    }
-
-    private fun toggleReadingMode() {
-        readingMode = if (readingMode == 0) 1 else 0
-        viewPager.orientation = if (readingMode == 0) ViewPager2.ORIENTATION_HORIZONTAL else ViewPager2.ORIENTATION_VERTICAL
+        nightButton.text = if (nightMode) "☀️" else "🌙"
+        applyTheme()
+        // Re-render current view
+        when (readingMode) {
+            0 -> {
+                pageRenderCache.clear()
+                viewPager.adapter?.notifyDataSetChanged()
+            }
+            1 -> {
+                verticalContainer.removeAllViews()
+                renderAllPagesVertical()
+            }
+            2 -> {
+                singlePageContainer.removeAllViews()
+                renderSinglePage(singlePageContainer, currentPage)
+            }
+        }
         saveState()
     }
 
-    private fun zoomCurrentPage(factor: Float) {
-        val holder = viewPager.findViewHolderForAdapterPosition(currentPage) as? PageViewHolder
-        (holder.itemView as? TouchImageView)?.let { it.zoomTo(it.currentZoom * factor) }
+    private fun sharePdf() {
+        val file = File(filePath)
+        val uri = if (file.exists()) {
+            androidx.core.content.FileProvider.getUriForFile(this, "com.shiati.library.fileprovider", file)
+        } else {
+            Uri.parse(filePath)
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, fileName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, "مشاركة $fileName"))
     }
 
-    private fun setupGestures() {
-        gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDoubleTap(e: MotionEvent?): Boolean {
-                val holder = viewPager.findViewHolderForAdapterPosition(currentPage) as? PageViewHolder
-                (holder.itemView as? TouchImageView)?.let {
-                    if (it.currentZoom > 1.5f) it.resetZoom() else it.zoomTo(2.5f, it.width / 2f, it.height / 2f)
-                }
-                return true
+    private fun toggleToolbar() {
+        isToolbarVisible = !isToolbarVisible
+        animateToolbar()
+    }
+
+    private fun animateToolbar() {
+        toolbar.animate().cancel()
+        val targetAlpha = if (isToolbarVisible) 1f else 0f
+        val targetY = if (isToolbarVisible) 0f else -toolbar.height.toFloat()
+        toolbar.animate()
+            .alpha(targetAlpha)
+            .translationY(targetY)
+            .setDuration(300)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun startToolbarAutoHide() {
+        toolbarHideRunnable = Runnable { hideToolbar() }
+        toolbar.postDelayed(toolbarHideRunnable!!, 3000)
+    }
+
+    private fun hideToolbar() {
+        if (isToolbarVisible) {
+            isToolbarVisible = false
+            animateToolbar()
+        }
+    }
+
+    private fun showToolbar() {
+        if (!isToolbarVisible) {
+            isToolbarVisible = true
+            animateToolbar()
+        }
+        // Reset auto-hide timer
+        toolbarHideRunnable?.let { toolbar.removeCallbacks(it) }
+        toolbar.postDelayed(toolbarHideRunnable!!, 3000)
+    }
+
+    private fun handleVerticalTouch(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                isDragging = false
             }
-        })
-        viewPager.setOnTouchListener { v, e ->
-            gestureDetector?.onTouchEvent(e) ?: false
+            MotionEvent.ACTION_MOVE -> {
+                isDragging = true
+                showToolbar()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!isDragging) {
+                    toggleToolbar()
+                }
+                lastScrollY = verticalScrollView.scrollY
+                saveState()
+            }
+        }
+        return false
+    }
+
+    private var isDragging = false
+
+    private fun restoreState() {
+        when (readingMode) {
+            0 -> {
+                viewPager.setCurrentItem(currentPage, false)
+            }
+            1 -> {
+                verticalScrollView.post {
+                    verticalScrollView.scrollTo(0, lastScrollY)
+                }
+            }
         }
     }
 
     private fun saveState() {
-        val prefs = getSharedPreferences("pdf_reader_state", MODE_PRIVATE)
-        prefs.edit()
-            .putInt("page_${intent.getStringExtra("path")?.hashCode() ?: 0}", currentPage)
-            .putFloat("zoom_${intent.getStringExtra("path")?.hashCode() ?: 0}", 1f)
-            .putInt("mode_${intent.getStringExtra("path")?.hashCode() ?: 0}", readingMode)
-            .putBoolean("night_${intent.getStringExtra("path")?.hashCode() ?: 0}", nightMode)
-            .apply()
+        prefs.edit().apply {
+            putInt("last_page_${filePath.hashCode()}", currentPage)
+            putFloat("last_zoom_${filePath.hashCode()}", lastZoom)
+            putInt("last_scroll_${filePath.hashCode()}", lastScrollY)
+            putBoolean("night_mode", nightMode)
+            putInt("reading_mode", readingMode)
+            apply()
+        }
     }
 
-    private fun loadState() {
-        val prefs = getSharedPreferences("pdf_reader_state", MODE_PRIVATE)
-        val key = intent.getStringExtra("path")?.hashCode() ?: 0
-        currentPage = prefs.getInt("page_$key", 0)
-        readingMode = prefs.getInt("mode_$key", 0)
-        nightMode = prefs.getBoolean("night_$key", false)
-        viewPager.currentItem = currentPage
-        viewPager.orientation = if (readingMode == 0) ViewPager2.ORIENTATION_HORIZONTAL else ViewPager2.ORIENTATION_VERTICAL
+    override fun onPause() {
+        super.onPause()
+        saveState()
+        toolbarHideRunnable?.let { toolbar.removeCallbacks(it) }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        executor.shutdown()
-        scope.cancel()
         renderer?.close()
         pfd?.close()
+        executor.shutdown()
+        scope.coroutineContext.cancel()
+        pageRenderCache.clear()
     }
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }
 
-/**
- * TouchImageView with pinch-to-zoom, pan, double-tap zoom
- */
-class TouchImageView(context: android.content.Context) : ImageView(context) {
+// Custom Zoomable ImageView with pinch-to-zoom and pan
+class ZoomableImageView(context: Context) : androidx.appcompat.widget.AppCompatImageView(context) {
 
-    private var matrix = Matrix()
-    private var currentZoom = 1f
-    private var minZoom = 0.5f
-    private var maxZoom = 4f
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var isDragging = false
+    private val matrix = Matrix()
+    private val savedMatrix = Matrix()
+    private var mode = 0
+    private val startPoint = PointF()
+    private var currentScale = 1f
+    var minZoom = 0.5f
+    var maxZoom = 4f
+    private val scaleDetector: ScaleGestureDetector
+    private var onTapListener: (() -> Unit)? = null
+    private var nightMode = false
 
     init {
         scaleType = ScaleType.MATRIX
-        setOnTouchListener { _, event -> onTouch(event) }
-    }
-
-    override fun setImageBitmap(bm: android.graphics.Bitmap?) {
-        super.setImageBitmap(bm)
-        resetZoom()
-    }
-
-    fun resetZoom() {
-        matrix.reset()
-        currentZoom = 1f
-        centerImage()
-        setImageMatrix(matrix)
-    }
-
-    fun zoomTo(targetZoom: Float, focusX: Float = width / 2f, focusY: Float = height / 2f) {
-        val newZoom = targetZoom.coerceIn(minZoom, maxZoom)
-        if (newZoom == currentZoom) return
-        matrix.postScale(newZoom / currentZoom, newZoom / currentZoom, focusX, focusY)
-        currentZoom = newZoom
-        checkBounds()
-        setImageMatrix(matrix)
-    }
-
-    private fun centerImage() {
-        val drawable = drawable ?: return
-        val dWidth = drawable.intrinsicWidth.toFloat()
-        val dHeight = drawable.intrinsicHeight.toFloat()
-        val scaleX = width / dWidth
-        val scaleY = height / dHeight
-        val scale = min(scaleX, scaleY)
-        matrix.postScale(scale, scale)
-        currentZoom = scale
-        val dx = (width - dWidth * scale) / 2f
-        val dy = (height - dHeight * scale) / 2f
-        matrix.postTranslate(dx, dy)
-        setImageMatrix(matrix)
-    }
-
-    private fun checkBounds() {
-        val drawable = drawable ?: return
-        val rect = RectF(0f, 0f, drawable.intrinsicWidth.toFloat(), drawable.intrinsicHeight.toFloat())
-        matrix.mapRect(rect)
-        val dx = when {
-            rect.width() < width -> (width - rect.width()) / 2f - rect.left
-            rect.left > 0 -> -rect.left
-            rect.right < width -> width - rect.right
-            else -> 0f
+        scaleDetector = ScaleGestureDetector(context, ScaleListener())
+        setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            handleTouch(event)
+            true
         }
-        val dy = when {
-            rect.height() < height -> (height - rect.height()) / 2f - rect.top
-            rect.top > 0 -> -rect.top
-            rect.bottom < height -> height - rect.bottom
-            else -> 0f
-        }
-        matrix.postTranslate(dx, dy)
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    fun setOnTapListener(listener: () -> Unit) {
+        onTapListener = listener
+    }
+
+    fun setNightMode(enabled: Boolean) {
+        nightMode = enabled
+    }
+
+    private fun handleTouch(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                lastTouchX = event.getX()
-                lastTouchY = event.getY()
-                isDragging = false
-                return true
+                savedMatrix.set(matrix)
+                startPoint.set(event.x, event.y)
+                mode = 1 // DRAG
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // Pinch zoom handled by ScaleGestureDetector
+                if (event.pointerCount >= 2) {
+                    savedMatrix.set(matrix)
+                    mode = 2 // ZOOM
+                }
             }
             MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount == 1) {
-                    val dx = event.getX() - lastTouchX
-                    val dy = event.getY() - lastTouchY
-                    if (abs(dx) > 5 || abs(dy) > 5) {
-                        isDragging = true
+                when (mode) {
+                    1 -> { // DRAG
+                        val dx = event.x - startPoint.x
+                        val dy = event.y - startPoint.y
+                        matrix.set(savedMatrix)
                         matrix.postTranslate(dx, dy)
                         checkBounds()
-                        setImageMatrix(matrix)
                     }
-                } else if (event.pointerCount == 2) {
-                    // Pinch zoom
-                    val x1 = event.getX(0)
-                    val y1 = event.getY(0)
-                    val x2 = event.getX(1)
-                    val y2 = event.getY(1)
-                    val distance = hypot(x2 - x1, y2 - y1)
-                    // Store last distance for scale calculation
+                    2 -> { // ZOOM - handled by ScaleGestureDetector
+                    }
                 }
-                lastTouchX = event.getX()
-                lastTouchY = event.getY()
-                return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                if (!isDragging && currentZoom == 1f) {
-                    performClick()
+                mode = 0 // NONE
+                if (event.pointerCount == 1) {
+                    // Check if it was a tap (not drag)
+                    val dx = event.x - startPoint.x
+                    val dy = event.y - startPoint.y
+                    if (Math.abs(dx) < 10 && Math.abs(dy) < 10) {
+                        onTapListener?.invoke()
+                    }
                 }
-                isDragging = false
             }
         }
+        setImageMatrix(matrix)
+        currentScale = getScale(matrix)
         return true
     }
 
-    private fun hypot(x: Float, y: Float): Float = kotlin.math.sqrt(x * x + y * y)
+    private inner class ScaleListener : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val scaleFactor = detector.scaleFactor
+            val focusX = detector.focusX
+            val focusY = detector.focusY
+
+            var newScale = currentScale * scaleFactor
+            newScale = newScale.coerceIn(minZoom, maxZoom)
+
+            if (newScale != currentScale) {
+                matrix.postScale(newScale / currentScale, newScale / currentScale, focusX, focusY)
+                checkBounds()
+                currentScale = newScale
+                setImageMatrix(matrix)
+                updateZoomIndicator(newScale)
+            }
+            return true
+        }
+    }
+
+    private fun checkBounds() {
+        val rect = RectF(0f, 0f, drawable?.intrinsicWidth ?: 0f, drawable?.intrinsicHeight ?: 0f)
+        matrix.mapRect(rect)
+
+        val viewWidth = width.toFloat()
+        val viewHeight = height.toFloat()
+
+        var dx = 0f
+        var dy = 0f
+
+        if (rect.width() < viewWidth) {
+            dx = (viewWidth - rect.width()) / 2 - rect.left
+        } else {
+            if (rect.left > 0) dx = -rect.left
+            else if (rect.right < viewWidth) dx = viewWidth - rect.right
+        }
+
+        if (rect.height() < viewHeight) {
+            dy = (viewHeight - rect.height()) / 2 - rect.top
+        } else {
+            if (rect.top > 0) dy = -rect.top
+            else if (rect.bottom < viewHeight) dy = viewHeight - rect.bottom
+        }
+
+        matrix.postTranslate(dx, dy)
+    }
+
+    private fun getScale(m: Matrix): Float {
+        val values = FloatArray(9)
+        m.getValues(values)
+        return values[Matrix.MSCALE_X]
+    }
+
+    private fun updateZoomIndicator(scale: Float) {
+        (context as? PdfReaderActivity)?.runOnUiThread {
+            (context as? PdfReaderActivity)?.zoomIndicator?.text = "${(scale * 100).toInt()}%"
+        }
+    }
+
+    override fun setImageBitmap(bm: Bitmap?) {
+        super.setImageBitmap(bm)
+        matrix.reset()
+        currentScale = 1f
+        // Center the image
+        bm?.let { bitmap ->
+            val scale = minOf(
+                width.toFloat() / bitmap.width,
+                height.toFloat() / bitmap.height,
+                1f
+            )
+            matrix.postScale(scale, scale)
+            matrix.postTranslate(
+                (width - bitmap.width * scale) / 2f,
+                (height - bitmap.height * scale) / 2f
+            )
+        }
+        setImageMatrix(matrix)
+    }
 }

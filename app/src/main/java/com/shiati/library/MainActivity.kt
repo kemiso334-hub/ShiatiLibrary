@@ -206,11 +206,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun exportBook(b: Book) {
-        val file = File(b.path)
-        val uri = if (file.exists()) {
-            android.net.Uri.fromFile(file)
+        val uri = if (b.path.startsWith("content://")) {
+            Uri.parse(b.path)
+        } else if (b.path.startsWith("file://")) {
+            Uri.parse(b.path)
         } else {
-            android.net.Uri.parse(b.path)
+            val file = File(b.path)
+            if (file.exists()) android.net.Uri.fromFile(file) else Uri.parse(b.path)
         }
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "*/*"
@@ -223,8 +225,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun exportAll() {
         val uris = books.mapNotNull { b ->
-            val file = File(b.path)
-            if (file.exists()) android.net.Uri.fromFile(file) else null
+            if (b.path.startsWith("content://") || b.path.startsWith("file://")) {
+                Uri.parse(b.path)
+            } else {
+                val file = File(b.path)
+                if (file.exists()) android.net.Uri.fromFile(file) else null
+            }
         }
         if (uris.isEmpty()) {
             android.widget.Toast.makeText(this, "لا توجد ملفات للتصدير", android.widget.Toast.LENGTH_SHORT).show()
@@ -264,34 +270,91 @@ class MainActivity : AppCompatActivity() {
             val cursor = db.rawQuery("SELECT title,author,category,path,format FROM books", null)
             val booksDir = File(filesDir, "Books")
             booksDir.mkdirs()
+            var importedCount = 0
+            var failedCount = 0
             while (cursor.moveToNext()) {
-                val title = cursor.getString(0)
-                val author = cursor.getString(1)
-                val category = cursor.getString(2)
-                val oldPath = cursor.getString(3)
-                val format = cursor.getString(4)
+                val title = cursor.getString(0) ?: "كتاب"
+                val author = cursor.getString(1) ?: ""
+                val category = cursor.getString(2) ?: ""
+                val oldPath = cursor.getString(3) ?: ""
+                val format = cursor.getString(4) ?: "pdf"
                 
                 var newPath = oldPath
+                var copySuccess = true
+                
                 // Try to copy PDF from old URI to local storage
                 if (format.equals("pdf", true) && oldPath.startsWith("content://")) {
                     try {
                         val oldUri = Uri.parse(oldPath)
-                        val destFile = File(booksDir, "${title.replace(" ", "_").replace("/", "_")}_${System.currentTimeMillis()}.pdf")
-                        contentResolver.openInputStream(Uri.parse(oldPath))?.use { input ->
+                        val safeTitle = title.replace(" ", "_").replace("/", "_").replace("\\", "_")
+                        val destFile = File(booksDir, "${safeTitle}_${System.currentTimeMillis()}_${importedCount}.pdf")
+                        contentResolver.openInputStream(oldUri)?.use { input ->
                             destFile.outputStream().use { output -> input.copyTo(output) }
                         }
-                        newPath = destFile.absolutePath
+                        if (destFile.exists() && destFile.length() > 0) {
+                            newPath = destFile.absolutePath
+                        } else {
+                            copySuccess = false
+                            destFile.delete()
+                        }
                     } catch (e: Exception) {
-                        // Keep original path if copy fails
+                        copySuccess = false
+                    }
+                } else if (format.equals("pdf", true) && oldPath.startsWith("file://")) {
+                    // Already a local file path
+                    val file = File(Uri.parse(oldPath).path!!)
+                    if (file.exists()) {
+                        // Copy to our Books directory for consistency
+                        val safeTitle = title.replace(" ", "_").replace("/", "_").replace("\\", "_")
+                        val destFile = File(booksDir, "${safeTitle}_${System.currentTimeMillis()}_${importedCount}.pdf")
+                        try {
+                            file.inputStream().use { input ->
+                                destFile.outputStream().use { output -> input.copyTo(output) }
+                            }
+                            if (destFile.exists() && destFile.length() > 0) {
+                                newPath = destFile.absolutePath
+                            } else {
+                                copySuccess = false
+                                destFile.delete()
+                            }
+                        } catch (e: Exception) {
+                            copySuccess = false
+                        }
+                    } else {
+                        copySuccess = false
+                    }
+                } else if (format.equals("pdf", true) && File(oldPath).exists()) {
+                    // Direct file path
+                    val file = File(oldPath)
+                    val safeTitle = title.replace(" ", "_").replace("/", "_").replace("\\", "_")
+                    val destFile = File(booksDir, "${safeTitle}_${System.currentTimeMillis()}_${importedCount}.pdf")
+                    try {
+                        file.inputStream().use { input ->
+                            destFile.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        if (destFile.exists() && destFile.length() > 0) {
+                            newPath = destFile.absolutePath
+                        } else {
+                            copySuccess = false
+                            destFile.delete()
+                        }
+                    } catch (e: Exception) {
+                        copySuccess = false
                     }
                 }
                 
-                val book = Book(title, "", category, newPath, format)
+                if (!copySuccess && format.equals("pdf", true)) {
+                    failedCount++
+                }
+                
+                val book = Book(title, author, category, newPath, format)
                 books.add(book)
+                importedCount++
             }
             cursor.close(); db.close(); tmp.delete()
             saveBooks()
-            android.widget.Toast.makeText(this, "تم استيراد قاعدة البيانات", android.widget.Toast.LENGTH_SHORT).show()
+            val msg = if (failedCount > 0) "تم استيراد $importedCount كتاب (فشل نسخ $failedCount ملف PDF)" else "تم استيراد $importedCount كتاب بنجاح"
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
             showMainWithFilter("", "الكل")
         } catch (e: Exception) {
             android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_LONG).show()

@@ -32,4 +32,7 @@ dependencies {
     implementation(libs.core.ktx)
     implementation(libs.appcompat)
     implementation(libs.material)
+    implementation(libs.viewpager2)
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.recyclerview)
 }

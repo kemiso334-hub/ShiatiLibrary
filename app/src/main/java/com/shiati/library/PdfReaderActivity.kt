@@ -91,5 +91,3 @@ class PdfReaderActivity : AppCompatActivity() {
         pfd?.close()
     }
 }
-EOF
-echo done

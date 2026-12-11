@@ -56,7 +56,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var selectionRow: LinearLayout
     private lateinit var btnSelectMode: Button
     private lateinit var btnDeleteSelected: Button
+    private lateinit var btnReaderMode: Button
     private lateinit var adapter: BookAdapter
+
+    // true = open books inside the library (built-in readers below),
+    // false = open externally in Shiati PDF / Shiati Doc. Persisted, so
+    // the choice can be flipped any time without reinstalling.
+    private var readerInternal = true
 
     private var query = ""
     private var category = "الكل"
@@ -95,6 +101,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("shiati_prefs", Context.MODE_PRIVATE)
+        readerInternal = prefs.getBoolean("reader_internal", true)
         store = LibraryStore(this)
         setContentView(buildUi())
         io.execute {
@@ -236,6 +243,29 @@ class MainActivity : AppCompatActivity() {
         actions.addView(btnSelectMode)
         root.addView(actions)
 
+        btnReaderMode = Button(this).apply {
+            textSize = 13f
+            background = plainBg()
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, dp(6), 0, 0)
+            layoutParams = lp
+            setOnClickListener {
+                readerInternal = !readerInternal
+                prefs.edit().putBoolean("reader_internal", readerInternal).apply()
+                updateReaderModeUi()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (readerInternal) "الفتح الآن داخل المكتبة" else "الفتح الآن في شيعتي PDF وDOC",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        root.addView(btnReaderMode)
+        updateReaderModeUi()
+
         // Selection actions (only in selection mode)
         selectionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -326,6 +356,14 @@ class MainActivity : AppCompatActivity() {
     private fun updateSelectionUi() {
         btnDeleteSelected.text = "حذف المحدد (${selectedIds.size})"
         updateCountUi()
+    }
+
+    private fun updateReaderModeUi() {
+        if (!::btnReaderMode.isInitialized) return
+        btnReaderMode.text = if (readerInternal)
+            "وضع الفتح: داخل المكتبة (اضغط للتبديل إلى الخارجي)"
+        else
+            "وضع الفتح: خارجي — شيعتي PDF وDOC (اضغط للتبديل إلى الداخلي)"
     }
 
     private fun toggleSelectionMode() {
@@ -612,6 +650,22 @@ class MainActivity : AppCompatActivity() {
             val f = localFileOf(b)
             if (f == null || !f.exists()) {
                 showRelinkDialog(b); return
+            }
+        }
+
+        val fmt = b.format.lowercase()
+        if (readerInternal && (fmt == "pdf" || fmt == "docx")) {
+            val intent = Intent(
+                this,
+                if (fmt == "pdf") PdfViewerActivity::class.java else DocViewerActivity::class.java
+            )
+            intent.putExtra("pdf_path", b.path)
+            intent.putExtra("pdf_name", b.title)
+            try {
+                startActivity(intent)
+                return
+            } catch (e: Exception) {
+                // fall through to external opening below
             }
         }
 

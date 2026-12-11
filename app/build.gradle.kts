@@ -6,12 +6,13 @@ plugins {
 android {
     namespace = "com.shiati.library"
     compileSdk = 35
+    buildToolsVersion = "36.0.0"
     defaultConfig {
         applicationId = "com.shiati.library"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "7.3"
+        versionCode = 11
+        versionName = "7.4"
     }
     buildTypes {
         release {

@@ -40,7 +40,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -596,32 +599,109 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
         return null;
     }
 
-    private void setupVertical(int startPage) {
+    // Resolve pdfPath (plain path, file:// or content://) to a readable
+    // file, exactly like PdfPageView.materializeInput does for horizontal
+    // mode. The old code passed pdfPath straight to new File(...), which
+    // fails for content:// books imported through the system picker:
+    // vertical mode then stayed visible but empty -- a frozen reader.
+    private File resolvePdfFile() throws IOException {
+        if (pdfPath != null && pdfPath.startsWith("content://")) {
+            InputStream in = getContentResolver().openInputStream(Uri.parse(pdfPath));
+            if (in == null) throw new IOException("تعذر فتح محتوى الملف");
+            File dir = getCacheDir();
+            File out = new File(dir, "vert_" + System.currentTimeMillis() + ".pdf");
+            File[] old = dir.listFiles();
+            if (old != null) {
+                for (File f : old) {
+                    if (f.getName().startsWith("vert_") && f.getName().endsWith(".pdf")) f.delete();
+                }
+            }
+            OutputStream os = new FileOutputStream(out);
+            byte[] buf = new byte[8192];
+            int n;
+            try {
+                while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
+            } finally {
+                try { in.close(); } catch (Exception ignored) {}
+                try { os.close(); } catch (Exception ignored) {}
+            }
+            return out;
+        }
+        if (pdfPath != null && pdfPath.startsWith("file://")) {
+            return new File(Uri.parse(pdfPath).getPath());
+        }
+        return new File(pdfPath);
+    }
+
+    // Never leave a blank, frozen vertical view behind: if the vertical
+    // renderer cannot be opened, fall back to horizontal reading.
+    private void revertToHorizontalMode() {
+        verticalMode = false;
+        prefs.edit().putBoolean("vertical_" + pdfPath, false).apply();
+        if (modeBtn != null) modeBtn.setText("عمودي ↕");
+        if (vertHScroll != null) vertHScroll.setVisibility(View.GONE);
+        if (pdfView != null) pdfView.setVisibility(View.VISIBLE);
+    }
+
+    private void setupVertical(final int startPage) {
         vertContainer.removeAllViews();
         try {
             if (vertRenderer != null) vertRenderer.close();
             if (vertPfd != null) vertPfd.close();
         } catch (Exception ignored) {}
+        vertRenderer = null;
+        vertPfd = null;
+        if (pdfPath != null && pdfPath.startsWith("content://")) {
+            // Copying a large book can take seconds: keep it off the UI
+            // thread, then build the vertical views back on it.
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        final File f = resolvePdfFile();
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (!isFinishing()) buildVerticalWithFile(f, startPage);
+                            }
+                        });
+                    } catch (final Exception e) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (!isFinishing()) {
+                                    Toast.makeText(PdfViewerActivity.this, "خطأ: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                                    revertToHorizontalMode();
+                                }
+                            }
+                        });
+                    }
+                }
+            }).start();
+            return;
+        }
         try {
-            vertPfd = ParcelFileDescriptor.open(new File(pdfPath), ParcelFileDescriptor.MODE_READ_ONLY);
+            buildVerticalWithFile(resolvePdfFile(), startPage);
+        } catch (IOException e) {
+            Toast.makeText(this, "خطأ: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            revertToHorizontalMode();
+        }
+    }
+
+    private void buildVerticalWithFile(File pdfFile, int startPage) {
+        try {
+            vertPfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY);
             vertRenderer = new PdfRenderer(vertPfd);
         } catch (IOException e) {
             Toast.makeText(this, "خطأ: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            revertToHorizontalMode();
             return;
         }
         vertPageCount = vertRenderer.getPageCount();
         vertPages = new ImageView[vertPageCount];
         vertLoaded = new boolean[vertPageCount];
         vertAspect = new float[vertPageCount];
+        // No openPage(0) probe on the UI thread any more: it blocked the
+        // first frame while switching. Aspects are learned per page as
+        // pages render (see loadVertPage).
         float sampleAspect = 1.3f;
-        if (vertPageCount > 0) {
-            PdfRenderer.Page first = null;
-            try {
-                first = vertRenderer.openPage(0);
-                if (first.getWidth() > 0) sampleAspect = (float) first.getHeight() / first.getWidth();
-            } catch (Exception ignored) {}
-            try { if (first != null) first.close(); } catch (Exception ignored) {}
-        }
         java.util.Arrays.fill(vertAspect, sampleAspect);
         if (startPage < 0) startPage = 0;
         if (vertPageCount > 0 && startPage >= vertPageCount) startPage = vertPageCount - 1;
@@ -840,8 +920,16 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
         int centerY = vertScroll.getScrollY() + vertScroll.getHeight() / 2;
         int cur = vertPageAtY(centerY);
         if (cur < vertWindowStart + 6 || cur > vertWindowEnd - 6) {
-            buildVerticalWindow(cur);
-            updateVertPageWidths();
+            // Rebuild only when the window would actually move. Near the
+            // start/end of a book the ±6 margin is always triggered, and
+            // rebuilding the same window on every scroll/layout pass
+            // could loop forever and freeze the reader.
+            int newLo = Math.max(0, cur - 20);
+            int newHi = Math.min(vertPageCount - 1, cur + 20);
+            if (newLo != vertWindowStart || newHi != vertWindowEnd) {
+                buildVerticalWindow(cur);
+                updateVertPageWidths();
+            }
         }
         loadVertWindow(cur);
         setPageText("صفحة " + (cur + 1) + " من " + vertPageCount);

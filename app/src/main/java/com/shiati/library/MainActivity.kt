@@ -254,7 +254,9 @@ class MainActivity : AppCompatActivity() {
             layoutParams = lp
             setOnClickListener {
                 readerInternal = !readerInternal
-                prefs.edit().putBoolean("reader_internal", readerInternal).apply()
+                // commit() (synchronous) so the chosen mode survives even
+                // if the app is killed right after toggling.
+                prefs.edit().putBoolean("reader_internal", readerInternal).commit()
                 updateReaderModeUi()
                 Toast.makeText(
                     this@MainActivity,

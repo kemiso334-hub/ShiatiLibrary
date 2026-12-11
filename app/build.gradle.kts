@@ -11,8 +11,8 @@ android {
         applicationId = "com.shiati.library"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "7.4"
+        versionCode = 12
+        versionName = "7.5"
     }
     buildTypes {
         release {

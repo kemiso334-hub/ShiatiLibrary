@@ -24,34 +24,26 @@
         <!-- Internal readers (copies of Shiati PDF / Shiati Doc viewers):
              background rendering + lazy thumbnails, so page count (even
              4000+) does not freeze the library. -->
+        <!-- Internal readers only: NOT exported and with no VIEW intent-
+             filter, so the system resolver can never select them when the
+             library opens a book externally. (Previously they were
+             exported VIEW handlers, so the external-mode fallback silently
+             reopened this same internal reader and the mode toggle
+             appeared to do nothing.) Explicit in-app intents still work. -->
         <activity
             android:name=".PdfViewerActivity"
-            android:exported="true"
+            android:exported="false"
             android:enableOnBackInvokedCallback="true"
             android:configChanges="orientation|screenSize"
             android:windowSoftInputMode="adjustResize"
-            android:theme="@android:style/Theme.Material.Light.NoActionBar">
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="content" android:mimeType="application/pdf" />
-                <data android:scheme="file" android:mimeType="application/pdf" />
-            </intent-filter>
-        </activity>
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
         <activity
             android:name=".DocViewerActivity"
-            android:exported="true"
+            android:exported="false"
             android:enableOnBackInvokedCallback="true"
             android:configChanges="orientation|screenSize"
             android:windowSoftInputMode="adjustResize"
-            android:theme="@android:style/Theme.Material.Light.NoActionBar">
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="content" android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
-                <data android:scheme="file" android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
-            </intent-filter>
-        </activity>
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
         <provider
             android:name=".DocFileProvider"
             android:authorities="com.shiati.library.docfileprovider"

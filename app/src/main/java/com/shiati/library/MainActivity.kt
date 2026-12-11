@@ -1,431 +1,1257 @@
 package com.shiati.library
 
+import android.app.ProgressDialog
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.MimeTypeMap
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
+/**
+ * Shiati Library — book shelf backed by SQLite (LibraryStore).
+ *
+ * Scalability: books live in SQLite; the list is a RecyclerView that
+ * pages through SQL results (60 at a time) as you scroll, so browsing,
+ * searching and sorting stay smooth with 20k+ books. All DB/file work
+ * runs on a single background executor.
+ *
+ * Opening: there is no internal reader. PDF books are handed to our
+ * Shiati PDF app when installed, DOCX to Shiati Doc, everything else
+ * to the system chooser (e.g. Honor Docs).
+ */
 class MainActivity : AppCompatActivity() {
-    private lateinit var prefs: android.content.SharedPreferences
-    private val books = mutableListOf<Book>()
-    private lateinit var container: LinearLayout
-    private var showDeleteMode = false
-    private val selectedForDelete = mutableSetOf<Book>()
-    private var pendingRelink: Book? = null
 
-    data class Book(val title: String, val author: String, val category: String, val path: String, val format: String)
+    private lateinit var store: LibraryStore
+    private lateinit var prefs: android.content.SharedPreferences
+    private val io = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var searchBox: EditText
+    private lateinit var sortSpinner: Spinner
+    private lateinit var filterRow: LinearLayout
+    private lateinit var recycler: RecyclerView
+    private lateinit var countText: TextView
+    private lateinit var selectionRow: LinearLayout
+    private lateinit var btnSelectMode: Button
+    private lateinit var btnDeleteSelected: Button
+    private lateinit var adapter: BookAdapter
+
+    private var query = ""
+    private var category = "الكل"
+    private var sort = 0
+    private var currentTotal = 0
+
+    private var selectionMode = false
+    private val selectedIds = LinkedHashSet<Long>()
+    private var pendingRelinkId: Long? = null
+    private var importPersistFlags = 0
+    private var progressDialog: ProgressDialog? = null
+
+    private val searchRunnable = Runnable {
+        query = searchBox.text.toString().trim()
+        resetList()
+    }
+
+    private val sortLabels = arrayOf(
+        "العنوان (أ-ي)", "العنوان (ي-أ)", "الأحدث إضافة",
+        "الأقدم إضافة", "الأكبر حجماً", "الأصغر حجماً"
+    )
+
+    private val allMimes = arrayOf(
+        "application/pdf", "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.presentation",
+        "application/rtf", "text/plain"
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("shiati_prefs", Context.MODE_PRIVATE)
-        loadBooks()
-        showMainWithFilter("", "الكل")
+        store = LibraryStore(this)
+        setContentView(buildUi())
+        io.execute {
+            store.migrateLegacyPrefsIfNeeded(prefs)
+            val cats = store.categories()
+            runOnUiThread {
+                buildCategoryChips(cats)
+                resetList()
+            }
+        }
     }
 
-    private fun loadBooks() {
-        books.clear()
-        val saved = prefs.getStringSet("books", emptySet()) ?: emptySet()
-        saved.forEach { entry ->
-            val parts = entry.split("|")
-            if (parts.size >= 5) books.add(Book(parts[0], parts[1], parts[2], parts[3], parts[4]))
+    override fun onDestroy() {
+        hideProgress()
+        io.shutdownNow()
+        try { store.close() } catch (ignored: Exception) {}
+        super.onDestroy()
+    }
+
+    // ---------------- UI ----------------
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun accentBg(color: Int, radiusDp: Int = 10): GradientDrawable {
+        val g = GradientDrawable()
+        g.cornerRadius = dp(radiusDp).toFloat()
+        g.setColor(color)
+        return g
+    }
+
+    private fun plainBg(): GradientDrawable {
+        val g = GradientDrawable()
+        g.cornerRadius = dp(10).toFloat()
+        g.setColor(Color.WHITE)
+        g.setStroke(dp(1), Color.parseColor("#C9C2B2"))
+        return g
+    }
+
+    private fun actionButton(text: String, bg: GradientDrawable, textColor: Int): Button {
+        val b = Button(this)
+        b.text = text
+        b.textSize = 15f
+        b.setTextColor(textColor)
+        b.background = bg
+        b.setPadding(dp(8), dp(10), dp(8), dp(10))
+        val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        lp.setMargins(dp(4), 0, dp(4), 0)
+        b.layoutParams = lp
+        return b
+    }
+
+    private fun buildUi(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+            setBackgroundColor(Color.parseColor("#F5F2EB"))
+        }
+
+        root.addView(TextView(this).apply {
+            text = "مكتبة شيعتي"
+            textSize = 26f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#233026"))
+            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
+        })
+
+        searchBox = EditText(this).apply {
+            hint = "بحث: عنوان أو مؤلف"
+            setSingleLine(true)
+            setBackground(plainBg())
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, dp(10), 0, 0)
+            layoutParams = lp
+        }
+        searchBox.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                mainHandler.removeCallbacks(searchRunnable)
+                mainHandler.postDelayed(searchRunnable, 300)
+            }
+        })
+        root.addView(searchBox)
+
+        // Sort row
+        val sortRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val sortLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        sortLp.setMargins(0, dp(6), 0, 0)
+        sortRow.layoutParams = sortLp
+        sortRow.addView(TextView(this).apply {
+            text = "ترتيب:"
+            textSize = 14f
+        })
+        sortSpinner = Spinner(this)
+        val spinAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, sortLabels)
+        spinAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        sortSpinner.adapter = spinAdapter
+        sortSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                if (sort != pos) { sort = pos; resetList() }
+            }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+        sortRow.addView(sortSpinner)
+        root.addView(sortRow)
+
+        // Category chips
+        val filterScroll = HorizontalScrollView(this)
+        filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        filterScroll.addView(filterRow)
+        root.addView(filterScroll)
+
+        // Main action buttons: unified import / export + selection mode
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val actLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        actLp.setMargins(0, dp(8), 0, 0)
+        actions.layoutParams = actLp
+
+        val btnImport = actionButton("⬇ استيراد", accentBg(Color.parseColor("#2E7D32")), Color.WHITE)
+        btnImport.setOnClickListener { showImportDialog() }
+        actions.addView(btnImport)
+
+        val btnExport = actionButton("⬆ تصدير", accentBg(Color.parseColor("#0277BD")), Color.WHITE)
+        btnExport.setOnClickListener { showExportDialog() }
+        actions.addView(btnExport)
+
+        btnSelectMode = actionButton("تحديد وحذف", plainBg(), Color.parseColor("#333333"))
+        btnSelectMode.setOnClickListener { toggleSelectionMode() }
+        actions.addView(btnSelectMode)
+        root.addView(actions)
+
+        // Selection actions (only in selection mode)
+        selectionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        val selLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        selLp.setMargins(0, dp(6), 0, 0)
+        selectionRow.layoutParams = selLp
+        val btnSelectAll = actionButton("تحديد الكل", plainBg(), Color.parseColor("#333333"))
+        btnSelectAll.setOnClickListener { selectAllMatching() }
+        selectionRow.addView(btnSelectAll)
+        val btnClearSel = actionButton("إلغاء التحديد", plainBg(), Color.parseColor("#333333"))
+        btnClearSel.setOnClickListener {
+            selectedIds.clear()
+            adapter.notifyDataSetChanged()
+            updateSelectionUi()
+        }
+        selectionRow.addView(btnClearSel)
+        btnDeleteSelected = actionButton("حذف المحدد (0)", accentBg(Color.parseColor("#C62828")), Color.WHITE)
+        btnDeleteSelected.setOnClickListener { confirmDeleteSelected() }
+        selectionRow.addView(btnDeleteSelected)
+        root.addView(selectionRow)
+
+        countText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#6B7267"))
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        root.addView(countText)
+
+        adapter = BookAdapter()
+        recycler = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            this.adapter = this@MainActivity.adapter
+            setHasFixedSize(true)
+            itemAnimator = null
+            setItemViewCacheSize(24)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        root.addView(recycler)
+        return root
+    }
+
+    private fun buildCategoryChips(cats: List<String>) {
+        filterRow.removeAllViews()
+        val all = listOf("الكل") + cats
+        if (category !in all) category = "الكل"
+        for (c in all) {
+            val selected = c == category
+            val chip = Button(this).apply {
+                text = c
+                textSize = 13f
+                setTextColor(if (selected) Color.WHITE else Color.parseColor("#333333"))
+                background = if (selected) accentBg(Color.parseColor("#2E7D32"), 16) else plainBg()
+                setPadding(dp(14), dp(6), dp(14), dp(6))
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                lp.setMargins(0, 0, dp(6), 0)
+                layoutParams = lp
+                setOnClickListener {
+                    category = c
+                    buildCategoryChips(all.drop(1))
+                    resetList()
+                }
+            }
+            filterRow.addView(chip)
         }
     }
 
-    private fun saveBooks() {
-        val set = books.map { "${it.title}|${it.author}|${it.category}|${it.path}|${it.format}" }.toSet()
-        prefs.edit().putStringSet("books", set).apply()
+    private fun refreshCategories() {
+        io.execute {
+            val cats = store.categories()
+            runOnUiThread { buildCategoryChips(cats) }
+        }
     }
 
-    private fun showMainWithFilter(q: String, cat: String) {
-        val scroll = ScrollView(this)
-        container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
-        scroll.addView(container)
-        setContentView(scroll)
+    private fun updateCountUi() {
+        var s = "المعروض ${adapter.items.size} من ${adapter.total} كتاب"
+        if (selectionMode) s += " • محدد ${selectedIds.size}"
+        countText.text = s
+    }
 
-        container.addView(TextView(this).apply { text = "مكتبة شيعتي"; textSize = 28f; gravity = android.view.Gravity.CENTER })
+    private fun updateSelectionUi() {
+        btnDeleteSelected.text = "حذف المحدد (${selectedIds.size})"
+        updateCountUi()
+    }
 
-        val search = EditText(this).apply { hint = "بحث: عنوان أو مؤلف"; setText(q) }
-        container.addView(search)
+    private fun toggleSelectionMode() {
+        selectionMode = !selectionMode
+        if (!selectionMode) selectedIds.clear()
+        selectionRow.visibility = if (selectionMode) View.VISIBLE else View.GONE
+        btnSelectMode.text = if (selectionMode) "إنهاء التحديد" else "تحديد وحذف"
+        adapter.notifyDataSetChanged()
+        updateSelectionUi()
+    }
 
-        val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val cats = listOf("الكل") + books.map { it.category }.distinct().filter { it.isNotEmpty() }
-        cats.forEach { c ->
-            filterRow.addView(Button(this).apply { text = c; setOnClickListener { showMainWithFilter(search.text.toString(), c) } })
-        }
-        container.addView(filterRow)
-
-        val btnImport = Button(this).apply { text = "استيراد كتاب/كتب" }
-        btnImport.setOnClickListener {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true) }
-            startActivityForResult(intent, 1001)
-        }
-        container.addView(btnImport)
-
-        val btnExportAll = Button(this).apply { text = "تصدير كل الكتب" }
-        btnExportAll.setOnClickListener { exportAll() }
-        container.addView(btnExportAll)
-
-        val btnExportDb = Button(this).apply { text = "تصدير قاعدة بيانات" }
-        btnExportDb.setOnClickListener { exportDb() }
-        container.addView(btnExportDb)
-
-        val btnDeleteMode = Button(this).apply { text = if (showDeleteMode) "إلغاء الحذف" else "وضع الحذف" }
-        btnDeleteMode.setOnClickListener { showDeleteMode = !showDeleteMode; selectedForDelete.clear(); showMainWithFilter(q, cat) }
-        container.addView(btnDeleteMode)
-
-        if (showDeleteMode) {
-            val deleteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val btnSelectAll = Button(this).apply { text = "تحديد الكل" }
-            btnSelectAll.setOnClickListener {
-                selectedForDelete.clear()
-                val filtered = books.filter { b ->
-                    (q.isBlank() || b.title.contains(q, true) || b.author.contains(q, true)) &&
-                    (cat == "الكل" || b.category == cat)
-                }
-                selectedForDelete.addAll(filtered)
-                showMainWithFilter(q, cat)
+    private fun selectAllMatching() {
+        val q = query; val cat = category; val s = sort
+        io.execute {
+            val ids = store.idsMatching(q, cat, s)
+            runOnUiThread {
+                selectedIds.clear()
+                selectedIds.addAll(ids)
+                adapter.notifyDataSetChanged()
+                updateSelectionUi()
+                Toast.makeText(this, "تم تحديد ${ids.size} كتاب", Toast.LENGTH_SHORT).show()
             }
-            deleteRow.addView(btnSelectAll)
-            val btnDeleteSelected = Button(this).apply { text = "حذف المحدد (${selectedForDelete.size})" }
-            btnDeleteSelected.setOnClickListener {
-                books.removeAll(selectedForDelete)
-                selectedForDelete.clear()
-                saveBooks()
-                showMainWithFilter(q, cat)
-            }
-            deleteRow.addView(btnDeleteSelected)
-            container.addView(deleteRow)
         }
+    }
 
-        val btnImportDb = Button(this).apply { text = "استيراد قاعدة بيانات" }
-        btnImportDb.setOnClickListener {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
-            startActivityForResult(intent, 1002)
-        }
-        container.addView(btnImportDb)
+    // ---------------- Paged list ----------------
 
-        val filtered = books.filter { b ->
-            (q.isBlank() || b.title.contains(q, true) || b.author.contains(q, true)) &&
-            (cat == "الكل" || b.category == cat)
-        }
-        filtered.forEach { b ->
-            val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(12, 8, 12, 8) }
-            if (showDeleteMode) {
-                val cb = CheckBox(this).apply {
-                    isChecked = selectedForDelete.contains(b)
-                    setOnCheckedChangeListener { _, isChecked ->
-                        if (isChecked) selectedForDelete.add(b) else selectedForDelete.remove(b)
-                    }
-                }
-                card.addView(cb)
-            }
-            card.addView(TextView(this).apply { text = b.title; textSize = 18f })
-            if (b.author.isNotEmpty()) card.addView(TextView(this).apply { text = "المؤلف: ${b.author}" })
-            if (b.category.isNotEmpty()) card.addView(TextView(this).apply { text = "القسم: ${b.category}" })
-            card.addView(TextView(this).apply { text = "الصيغة: ${b.format}" })
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val btnOpen = Button(this).apply { text = "فتح" }
-            btnOpen.setOnClickListener { openBook(b) }
-            row.addView(btnOpen)
-            val btnExport = Button(this).apply { text = "تصدير" }
-            btnExport.setOnClickListener {
-                try { exportBook(b) } catch (e: Exception) { android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_SHORT).show() }
-            }
-            row.addView(btnExport)
-            val btnDelete = Button(this).apply { text = "حذف" }
-            btnDelete.setOnClickListener {
-                try {
-                    android.app.AlertDialog.Builder(this).setTitle("حذف").setMessage("حذف ${b.title}؟").setPositiveButton("نعم") { _, _ ->
-                        books.remove(b)
-                        saveBooks()
-                        showMainWithFilter(q, cat)
-                    }.setNegativeButton("لا", null).show()
-                } catch (e: Exception) {
-                    android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
+    private fun resetList() {
+        val gen = adapter.beginReset()
+        val q = query; val cat = category; val s = sort
+        io.execute {
+            val total = store.count(q, cat)
+            val first = store.page(q, cat, s, 0, PAGE_SIZE)
+            runOnUiThread {
+                if (gen == adapter.generation) {
+                    currentTotal = total
+                    adapter.setFirstPage(first, total)
                 }
             }
-            row.addView(btnDelete)
+        }
+    }
+
+    private fun loadNextPage(gen: Int) {
+        val q = query; val cat = category; val s = sort
+        val offset = adapter.items.size
+        io.execute {
+            val next = store.page(q, cat, s, offset, PAGE_SIZE)
+            runOnUiThread {
+                if (gen == adapter.generation) adapter.appendPage(next)
+                else adapter.loading = false
+            }
+        }
+    }
+
+    inner class BookAdapter : RecyclerView.Adapter<BookAdapter.VH>() {
+        val items = mutableListOf<Book>()
+        var total = 0
+        var loading = false
+        var generation = 0
+
+        fun beginReset(): Int {
+            generation++
+            items.clear()
+            total = 0
+            loading = false
+            notifyDataSetChanged()
+            return generation
+        }
+
+        fun setFirstPage(data: List<Book>, totalCount: Int) {
+            items.clear()
+            items.addAll(data)
+            total = totalCount
+            loading = false
+            notifyDataSetChanged()
+            updateCountUi()
+        }
+
+        fun appendPage(data: List<Book>) {
+            loading = false
+            if (data.isEmpty()) return
+            val start = items.size
+            items.addAll(data)
+            notifyItemRangeInserted(start, data.size)
+            updateCountUi()
+        }
+
+        fun removeById(id: Long) {
+            val idx = items.indexOfFirst { it.id == id }
+            if (idx >= 0) {
+                items.removeAt(idx)
+                total--
+                notifyItemRemoved(idx)
+                updateCountUi()
+            }
+        }
+
+        fun updateBook(updated: Book) {
+            val idx = items.indexOfFirst { it.id == updated.id }
+            if (idx >= 0) {
+                items[idx] = updated
+                notifyItemChanged(idx)
+            }
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val card = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = plainBg()
+            }
+            val lp = RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, dp(8))
+            card.layoutParams = lp
+
+            val checkBox = CheckBox(this@MainActivity)
+            card.addView(checkBox)
+
+            val title = TextView(this@MainActivity).apply {
+                textSize = 17f
+                setTextColor(Color.parseColor("#212121"))
+                setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            card.addView(title)
+
+            val author = TextView(this@MainActivity).apply {
+                textSize = 13f
+                setTextColor(Color.parseColor("#616161"))
+            }
+            card.addView(author)
+
+            val meta = TextView(this@MainActivity).apply {
+                textSize = 12f
+                setTextColor(Color.parseColor("#757575"))
+            }
+            card.addView(meta)
+
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(6), 0, 0)
+            }
+            fun smallBtn(label: String): Button {
+                val b = Button(this@MainActivity)
+                b.text = label
+                b.textSize = 13f
+                b.setPadding(dp(6), dp(4), dp(6), dp(4))
+                val blp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                blp.setMargins(0, 0, dp(6), 0)
+                b.layoutParams = blp
+                return b
+            }
+            val btnOpen = smallBtn("فتح")
+            val btnShare = smallBtn("تصدير")
+            val btnDelete = smallBtn("حذف")
+            row.addView(btnOpen); row.addView(btnShare); row.addView(btnDelete)
             card.addView(row)
-            container.addView(card)
+            return VH(card, checkBox, title, author, meta, btnOpen, btnShare, btnDelete)
         }
-        if (filtered.isEmpty()) container.addView(TextView(this).apply { text = "لا توجد كتب. استورد كتباً من جهازك." })
+
+        override fun onBindViewHolder(h: VH, position: Int) {
+            val b = items[position]
+            h.title.text = if (b.title.isBlank()) "(بدون عنوان)" else b.title
+            if (b.author.isNotEmpty()) {
+                h.author.visibility = View.VISIBLE
+                h.author.text = "المؤلف: ${b.author}"
+            } else h.author.visibility = View.GONE
+
+            val parts = mutableListOf<String>()
+            if (b.category.isNotEmpty()) parts.add("القسم: ${b.category}")
+            if (b.format.isNotEmpty()) parts.add(b.format.uppercase())
+            formatSize(b.size)?.let { parts.add(it) }
+            h.meta.text = parts.joinToString(" • ")
+
+            h.checkBox.visibility = if (selectionMode) View.VISIBLE else View.GONE
+            h.checkBox.setOnCheckedChangeListener(null)
+            h.checkBox.isChecked = selectedIds.contains(b.id)
+            h.checkBox.setOnCheckedChangeListener { _, checked ->
+                if (checked) selectedIds.add(b.id) else selectedIds.remove(b.id)
+                updateSelectionUi()
+            }
+            h.card.setOnClickListener {
+                if (selectionMode) {
+                    h.checkBox.isChecked = !h.checkBox.isChecked
+                } else {
+                    openBook(b)
+                }
+            }
+            h.btnOpen.setOnClickListener { openBook(b) }
+            h.btnShare.setOnClickListener { shareSingleBook(b) }
+            h.btnDelete.setOnClickListener { confirmDeleteOne(b) }
+
+            if (position >= items.size - 6 && !loading && items.size < total) {
+                loading = true
+                loadNextPage(generation)
+            }
+        }
+
+        inner class VH(
+            val card: LinearLayout,
+            val checkBox: CheckBox,
+            val title: TextView,
+            val author: TextView,
+            val meta: TextView,
+            val btnOpen: Button,
+            val btnShare: Button,
+            val btnDelete: Button
+        ) : RecyclerView.ViewHolder(card)
+    }
+
+    private fun formatSize(size: Long): String? {
+        if (size <= 0) return null
+        return when {
+            size < 1024 -> "$size B"
+            size < 1024 * 1024 -> "${size / 1024} KB"
+            else -> "${size / (1024 * 1024)} MB"
+        }
+    }
+
+    // ---------------- Open / share (external readers) ----------------
+
+    private fun mimeForBook(b: Book): String {
+        return when (b.format.lowercase()) {
+            "pdf" -> "application/pdf"
+            "doc" -> "application/msword"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xls" -> "application/vnd.ms-excel"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "odt" -> "application/vnd.oasis.opendocument.text"
+            "ods" -> "application/vnd.oasis.opendocument.spreadsheet"
+            "odp" -> "application/vnd.oasis.opendocument.presentation"
+            "rtf" -> "application/rtf"
+            "txt" -> "text/plain"
+            else -> {
+                val ext = extensionOf(b.path).lowercase()
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            }
+        }
+    }
+
+    private fun extensionOf(path: String): String {
+        val clean = path.substringBefore('?')
+        val dot = clean.lastIndexOf('.')
+        val slash = clean.lastIndexOf('/')
+        return if (dot > slash && dot >= 0) clean.substring(dot + 1) else ""
+    }
+
+    private fun grantableUri(b: Book): Uri {
+        return when {
+            b.path.startsWith("content://") -> Uri.parse(b.path)
+            b.path.startsWith("file://") -> FileProvider.getUriForFile(
+                this, FILE_PROVIDER_AUTHORITY, File(Uri.parse(b.path).path ?: b.path)
+            )
+            else -> FileProvider.getUriForFile(this, FILE_PROVIDER_AUTHORITY, File(b.path))
+        }
+    }
+
+    private fun localFileOf(b: Book): File? = when {
+        b.path.startsWith("content://") -> null
+        b.path.startsWith("file://") -> Uri.parse(b.path).path?.let { File(it) }
+        else -> File(b.path)
     }
 
     private fun openBook(b: Book) {
-        // If the stored URI lost its permission (books imported before persistable
-        // grants were taken), offer to re-link the file instead of crashing.
-        // The book record itself is always preserved.
-        if (b.path.startsWith("content://") || b.path.startsWith("file://")) {
+        // Verify access first; expired SAF grants offer re-linking and the
+        // book record is always preserved.
+        if (b.path.startsWith("content://")) {
             try {
                 contentResolver.openFileDescriptor(Uri.parse(b.path), "r")?.close()
             } catch (e: SecurityException) {
-                showRelinkDialog(b)
-                return
+                showRelinkDialog(b); return
             } catch (e: Exception) {
-                android.widget.Toast.makeText(this, "لا يمكن الوصول إلى الملف: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "لا يمكن الوصول إلى الملف: ${e.message}", Toast.LENGTH_LONG).show()
                 return
-            }
-        }
-        if (b.format.equals("pdf", true)) {
-            try {
-                val intent = Intent(this, PdfReaderActivity::class.java).apply { putExtra("path", b.path) }
-                startActivity(intent)
-            } catch (e: Exception) {
-                android.widget.Toast.makeText(this, "فشل فتح الملف: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
             }
         } else {
-            try {
-                val mime = when (b.format.lowercase()) {
-                    "doc" -> "application/msword"
-                    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                    else -> "*/*"
-                }
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(Uri.parse(b.path), mime)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(intent)
-            } catch (e: SecurityException) {
-                showRelinkDialog(b)
-            } catch (e: android.content.ActivityNotFoundException) {
-                android.widget.Toast.makeText(this, "لا يوجد تطبيق لفتح هذا النوع من الملفات", android.widget.Toast.LENGTH_LONG).show()
-            } catch (e: Exception) {
-                android.widget.Toast.makeText(this, "فشل فتح الملف: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+            val f = localFileOf(b)
+            if (f == null || !f.exists()) {
+                showRelinkDialog(b); return
             }
+        }
+
+        val uri = try {
+            grantableUri(b)
+        } catch (e: Exception) {
+            Toast.makeText(this, "فشل فتح الملف: ${e.message}", Toast.LENGTH_LONG).show()
+            return
+        }
+        val mime = mimeForBook(b)
+        // Prefer our own readers when installed, then fall back to any handler.
+        val preferred = when (b.format.lowercase()) {
+            "pdf" -> "com.karrar.shiatipdf"
+            "docx" -> "com.karrar.shiatidoc"
+            else -> null
+        }
+        if (preferred != null && tryView(uri, mime, preferred)) return
+        if (tryView(uri, mime, null)) return
+        Toast.makeText(
+            this,
+            "لا يوجد تطبيق لفتح هذا النوع من الملفات (ثبّت شيعتي PDF أو مستند شيعتي أو مستندات Honor)",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    private fun tryView(uri: Uri, mime: String, pkg: String?): Boolean {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addCategory(Intent.CATEGORY_DEFAULT)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (pkg != null) setPackage(pkg)
+        }
+        return try {
+            startActivity(intent)
+            true
+        } catch (e: ActivityNotFoundException) {
+            false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun shareSingleBook(b: Book) {
+        try {
+            val uri = grantableUri(b)
+            val mime = mimeForBook(b).let { if (it == "*/*") "*/*" else it }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, b.title)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "فشل التصدير: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun showRelinkDialog(b: Book) {
         android.app.AlertDialog.Builder(this)
             .setTitle("انتهت صلاحية الوصول إلى الملف")
-            .setMessage("فقد التطبيق صلاحية الوصول إلى ملف \"${b.title}\". بيانات الكتاب محفوظة كما هي — يمكنك إعادة تحديد الملف لربطه بالكتاب من جديد.")
+            .setMessage("فقدت المكتبة الوصول إلى ملف \"${b.title}\". بيانات الكتاب محفوظة كما هي — يمكنك إعادة تحديد الملف لربطه بالكتاب من جديد.")
             .setPositiveButton("إعادة تحديد الملف") { _, _ ->
-                pendingRelink = b
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
+                pendingRelinkId = b.id
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, allMimes)
+                }
                 startActivityForResult(intent, 1003)
             }
             .setNegativeButton("إلغاء", null)
             .show()
     }
 
-    private fun exportBook(b: Book) {
-        val uri = if (b.path.startsWith("content://")) {
-            Uri.parse(b.path)
-        } else if (b.path.startsWith("file://")) {
-            Uri.parse(b.path)
-        } else {
-            val file = File(b.path)
-            if (file.exists()) android.net.Uri.fromFile(file) else Uri.parse(b.path)
-        }
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "*/*"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, b.title)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(intent, "تصدير ${b.title}"))
+    // ---------------- Delete ----------------
+
+    private fun confirmDeleteOne(b: Book) {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("حذف")
+            .setMessage("حذف \"${b.title}\" من المكتبة؟ (الملف الأصلي على الجهاز لن يُحذف)")
+            .setPositiveButton("نعم") { _, _ ->
+                io.execute {
+                    val id = b.id
+                    store.deleteIds(listOf(id))
+                    runOnUiThread {
+                        selectedIds.remove(id)
+                        adapter.removeById(id)
+                        updateSelectionUi()
+                    }
+                }
+            }
+            .setNegativeButton("لا", null)
+            .show()
     }
 
-    private fun exportAll() {
-        val uris = books.mapNotNull { b ->
-            if (b.path.startsWith("content://") || b.path.startsWith("file://")) {
-                Uri.parse(b.path)
-            } else {
-                val file = File(b.path)
-                if (file.exists()) android.net.Uri.fromFile(file) else null
-            }
-        }
-        if (uris.isEmpty()) {
-            android.widget.Toast.makeText(this, "لا توجد ملفات للتصدير", android.widget.Toast.LENGTH_SHORT).show()
+    private fun confirmDeleteSelected() {
+        if (selectedIds.isEmpty()) {
+            Toast.makeText(this, "لم يتم تحديد أي كتاب", Toast.LENGTH_SHORT).show()
             return
         }
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "*/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-            putExtra(Intent.EXTRA_SUBJECT, "مكتبة شيعتي")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(intent, "تصدير كل الكتب"))
-    }
-
-    private fun exportDb() {
-        val dbFile = File(filesDir, "shiati_library.db")
-        val db = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile.path, null)
-        db.execSQL("CREATE TABLE IF NOT EXISTS books (title TEXT, author TEXT, category TEXT, path TEXT, format TEXT)")
-        db.execSQL("DELETE FROM books")
-        books.forEach { b -> db.execSQL("INSERT INTO books VALUES (?,?,?,?,?)", arrayOf(b.title, b.author, b.category, b.path, b.format)) }
-        db.close()
-        val uri = androidx.core.content.FileProvider.getUriForFile(this, "com.shiati.library.fileprovider", dbFile)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "*/*"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "shiati_library.db")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(intent, "تصدير قاعدة بيانات"))
-    }
-
-    private fun importDb(uri: Uri) {
-        try {
-            val tmp = File(filesDir, "import_tmp.db")
-            contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { output -> input.copyTo(output) } }
-            val db = android.database.sqlite.SQLiteDatabase.openDatabase(tmp.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY)
-            val cursor = db.rawQuery("SELECT title,author,category,path,format FROM books", null)
-            val booksDir = File(filesDir, "Books")
-            booksDir.mkdirs()
-            var importedCount = 0
-            var failedCount = 0
-            while (cursor.moveToNext()) {
-                val title = cursor.getString(0) ?: "كتاب"
-                val author = cursor.getString(1) ?: ""
-                val category = cursor.getString(2) ?: ""
-                val oldPath = cursor.getString(3) ?: ""
-                val format = cursor.getString(4) ?: "pdf"
-                
-                var newPath = oldPath
-                var copySuccess = true
-                
-                // Try to copy PDF from old URI to local storage
-                if (format.equals("pdf", true) && oldPath.startsWith("content://")) {
-                    try {
-                        val oldUri = Uri.parse(oldPath)
-                        val safeTitle = title.replace(" ", "_").replace("/", "_").replace("\\", "_")
-                        val destFile = File(booksDir, "${safeTitle}_${System.currentTimeMillis()}_${importedCount}.pdf")
-                        contentResolver.openInputStream(oldUri)?.use { input ->
-                            destFile.outputStream().use { output -> input.copyTo(output) }
-                        }
-                        if (destFile.exists() && destFile.length() > 0) {
-                            newPath = destFile.absolutePath
-                        } else {
-                            copySuccess = false
-                            destFile.delete()
-                        }
-                    } catch (e: Exception) {
-                        copySuccess = false
-                    }
-                } else if (format.equals("pdf", true) && oldPath.startsWith("file://")) {
-                    // Already a local file path
-                    val file = File(Uri.parse(oldPath).path!!)
-                    if (file.exists()) {
-                        // Copy to our Books directory for consistency
-                        val safeTitle = title.replace(" ", "_").replace("/", "_").replace("\\", "_")
-                        val destFile = File(booksDir, "${safeTitle}_${System.currentTimeMillis()}_${importedCount}.pdf")
-                        try {
-                            file.inputStream().use { input ->
-                                destFile.outputStream().use { output -> input.copyTo(output) }
-                            }
-                            if (destFile.exists() && destFile.length() > 0) {
-                                newPath = destFile.absolutePath
-                            } else {
-                                copySuccess = false
-                                destFile.delete()
-                            }
-                        } catch (e: Exception) {
-                            copySuccess = false
-                        }
-                    } else {
-                        copySuccess = false
-                    }
-                } else if (format.equals("pdf", true) && File(oldPath).exists()) {
-                    // Direct file path
-                    val file = File(oldPath)
-                    val safeTitle = title.replace(" ", "_").replace("/", "_").replace("\\", "_")
-                    val destFile = File(booksDir, "${safeTitle}_${System.currentTimeMillis()}_${importedCount}.pdf")
-                    try {
-                        file.inputStream().use { input ->
-                            destFile.outputStream().use { output -> input.copyTo(output) }
-                        }
-                        if (destFile.exists() && destFile.length() > 0) {
-                            newPath = destFile.absolutePath
-                        } else {
-                            copySuccess = false
-                            destFile.delete()
-                        }
-                    } catch (e: Exception) {
-                        copySuccess = false
+        val ids = selectedIds.toList()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("حذف")
+            .setMessage("حذف ${ids.size} كتاب من المكتبة؟ (الملفات الأصلية على الجهاز لن تُحذف)")
+            .setPositiveButton("نعم") { _, _ ->
+                showProgress("جارٍ الحذف...")
+                io.execute {
+                    val n = store.deleteIds(ids)
+                    runOnUiThread {
+                        hideProgress()
+                        selectedIds.removeAll(ids.toSet())
+                        Toast.makeText(this, "تم حذف $n كتاب", Toast.LENGTH_SHORT).show()
+                        resetList()
+                        refreshCategories()
                     }
                 }
-                
-                if (!copySuccess && format.equals("pdf", true)) {
-                    failedCount++
-                }
-                
-                val book = Book(title, author, category, newPath, format)
-                books.add(book)
-                importedCount++
             }
-            cursor.close(); db.close(); tmp.delete()
-            saveBooks()
-            val msg = if (failedCount > 0) "تم استيراد $importedCount كتاب (فشل نسخ $failedCount ملف PDF)" else "تم استيراد $importedCount كتاب بنجاح"
-            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
-            showMainWithFilter("", "الكل")
-        } catch (e: Exception) {
-            android.widget.Toast.makeText(this, "فشل: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+            .setNegativeButton("لا", null)
+            .show()
+    }
+
+    // ---------------- Unified export ----------------
+
+    private fun showExportDialog() {
+        if (currentTotal <= 0) {
+            Toast.makeText(this, "لا توجد كتب للتصدير", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val types = arrayOf("قاعدة بيانات (.db)", "الملفات الأصلية في ملف ZIP")
+        android.app.AlertDialog.Builder(this)
+            .setTitle("تصدير — اختر الصيغة")
+            .setItems(types) { _, which -> showExportScopeDialog(which) }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showExportScopeDialog(type: Int) {
+        val items = arrayOf(
+            "الكل ($currentTotal كتاب)",
+            "المحدد فقط (${selectedIds.size})",
+            "عدد معين من الكتب..."
+        )
+        android.app.AlertDialog.Builder(this)
+            .setTitle("تصدير — اختر النطاق")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> doExport(type, Scope.All)
+                    1 -> {
+                        if (selectedIds.isEmpty()) {
+                            Toast.makeText(this, "لم يتم تحديد كتب — فعّل «تحديد وحذف» وحدد الكتب أولاً", Toast.LENGTH_LONG).show()
+                        } else {
+                            doExport(type, Scope.Selected(selectedIds.toList()))
+                        }
+                    }
+                    else -> showNumberInputDialog(
+                        title = "عدد الكتب للتصدير",
+                        message = "سيتم تصدير أول هذا العدد حسب الترتيب والفلتر الحالي (المتاح: $currentTotal)",
+                        max = currentTotal
+                    ) { n -> doExport(type, Scope.FirstN(n)) }
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showNumberInputDialog(title: String, message: String, max: Int, onOk: (Int) -> Unit) {
+        val input = EditText(this).apply {
+            hint = "العدد (1 - $max)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setView(input)
+            .setPositiveButton("متابعة") { _, _ ->
+                val n = input.text.toString().trim().toIntOrNull()
+                if (n == null || n < 1 || n > max) {
+                    Toast.makeText(this, "أدخل عدداً بين 1 و $max", Toast.LENGTH_SHORT).show()
+                } else {
+                    onOk(n)
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun doExport(type: Int, scope: Scope) {
+        showProgress(if (type == 0) "جارٍ إنشاء قاعدة البيانات..." else "جارٍ ضغط الملفات الأصلية...")
+        val q = query; val cat = category; val s = sort
+        io.execute {
+            try {
+                val file: File
+                val count: Int
+                if (type == 0) {
+                    file = File(cacheDir, "shiati_library_export.db")
+                    count = store.writeExportDb(file, scope, q, cat, s)
+                } else {
+                    file = File(cacheDir, "shiati_books_export.zip")
+                    count = zipScope(file, scope, q, cat, s)
+                }
+                runOnUiThread {
+                    hideProgress()
+                    if (count > 0) shareExportFile(file, "تصدير المكتبة")
+                    else Toast.makeText(this, "لا توجد ملفات صالحة للتصدير في هذا النطاق", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    hideProgress()
+                    Toast.makeText(this, "فشل التصدير: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
+
+    private fun zipScope(dest: File, scope: Scope, q: String, cat: String, s: Int): Int {
+        val usedNames = mutableSetOf<String>()
+        var count = 0
+        ZipOutputStream(FileOutputStream(dest)).use { zos ->
+            var offset = 0
+            while (true) {
+                val chunk = store.pageScope(scope, q, cat, s, offset, 200)
+                if (chunk.isEmpty()) break
+                for (b in chunk) {
+                    val input = openBookStream(b) ?: continue
+                    try {
+                        val name = uniqueEntryName(b, usedNames)
+                        zos.putNextEntry(ZipEntry(name))
+                        input.use { it.copyTo(zos) }
+                        zos.closeEntry()
+                        count++
+                    } catch (e: Exception) {
+                        try { zos.closeEntry() } catch (ignored: Exception) {}
+                    }
+                }
+                offset += chunk.size
+                if (chunk.size < 200) break
+            }
+        }
+        return count
+    }
+
+    private fun uniqueEntryName(b: Book, used: MutableSet<String>): String {
+        var base = b.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+        if (base.isEmpty()) base = "book"
+        if (base.length > 80) base = base.substring(0, 80)
+        var ext = b.format.lowercase().ifEmpty { extensionOf(b.path).lowercase() }
+        if (ext.isEmpty()) ext = "bin"
+        var name = "$base.$ext"
+        var i = 2
+        while (!used.add(name)) {
+            name = "${base}_$i.$ext"
+            i++
+        }
+        return name
+    }
+
+    private fun openBookStream(b: Book): InputStream? {
+        return try {
+            when {
+                b.path.startsWith("content://") -> contentResolver.openInputStream(Uri.parse(b.path))
+                b.path.startsWith("file://") -> FileInputStream(File(Uri.parse(b.path).path ?: ""))
+                else -> File(b.path).let { if (it.exists()) FileInputStream(it) else null }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun shareExportFile(file: File, title: String) {
+        try {
+            val uri = FileProvider.getUriForFile(this, FILE_PROVIDER_AUTHORITY, file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "*/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, file.name)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, title))
+        } catch (e: Exception) {
+            Toast.makeText(this, "فشل مشاركة ملف التصدير: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ---------------- Unified import ----------------
+
+    private fun showImportDialog() {
+        val types = arrayOf(
+            "ملفات كتب / مستندات (PDF, DOC, DOCX, ...)",
+            "قاعدة بيانات (.db)"
+        )
+        android.app.AlertDialog.Builder(this)
+            .setTitle("استيراد — اختر المصدر")
+            .setItems(types) { _, which ->
+                if (which == 0) {
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_MIME_TYPES, allMimes)
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    startActivityForResult(intent, 1001)
+                } else {
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                    startActivityForResult(intent, 1002)
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun queryColumn(uri: Uri, column: String): String? {
+        var result: String? = null
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(column)
+                    if (idx >= 0) result = c.getString(idx)
+                }
+            }
+        } catch (ignored: Exception) {}
+        return result
+    }
+
+    private fun querySize(uri: Uri): Long {
+        val s = queryColumn(uri, OpenableColumns.SIZE)
+        return s?.toLongOrNull() ?: 0L
+    }
+
+    private fun importFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val flags = importPersistFlags
+        showProgress("جارٍ استيراد ${uris.size} ملف...")
+        io.execute {
+            var inserted = 0
+            var skipped = 0
+            val batch = mutableListOf<Book>()
+            fun flush() {
+                if (batch.isNotEmpty()) {
+                    inserted += store.insertBooks(batch)
+                    batch.clear()
+                }
+            }
+            for (uri in uris) {
+                try {
+                    if (flags != 0) {
+                        try { contentResolver.takePersistableUriPermission(uri, flags) } catch (ignored: Exception) {}
+                    }
+                    var name = queryColumn(uri, OpenableColumns.DISPLAY_NAME)
+                        ?: uri.lastPathSegment ?: "كتاب"
+                    var ext = extensionOf(name).lowercase()
+                    if (ext.isEmpty()) {
+                        ext = MimeTypeMap.getSingleton()
+                            .getExtensionFromMimeType(contentResolver.getType(uri) ?: "") ?: "pdf"
+                    }
+                    batch.add(
+                        Book(
+                            title = name, author = "", category = "",
+                            path = uri.toString(), format = ext,
+                            size = querySize(uri), addedAt = System.currentTimeMillis()
+                        )
+                    )
+                    if (batch.size >= 500) flush()
+                } catch (e: Exception) {
+                    skipped++
+                }
+            }
+            flush()
+            val ins = inserted; val skp = skipped
+            runOnUiThread {
+                hideProgress()
+                Toast.makeText(
+                    this,
+                    if (skp > 0) "تم استيراد $ins كتاب (تخطي $skp)" else "تم استيراد $ins كتاب بنجاح",
+                    Toast.LENGTH_LONG
+                ).show()
+                resetList()
+                refreshCategories()
+            }
+        }
+    }
+
+    private fun importDbFlow(uri: Uri) {
+        showProgress("جارٍ قراءة قاعدة البيانات...")
+        io.execute {
+            val tmp = File(cacheDir, "import_tmp.db")
+            try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                } ?: throw Exception("تعذر قراءة الملف")
+                val total = countDbRows(tmp)
+                runOnUiThread {
+                    hideProgress()
+                    if (total <= 0) {
+                        Toast.makeText(this, "ملف قاعدة بيانات غير صالح أو فارغ", Toast.LENGTH_LONG).show()
+                        tmp.delete()
+                        return@runOnUiThread
+                    }
+                    if (total == 1) {
+                        importDbRows(tmp, 1)
+                    } else {
+                        val items = arrayOf(
+                            "الكل ($total كتاب)",
+                            "عدد معين من الكتب..."
+                        )
+                        android.app.AlertDialog.Builder(this)
+                            .setTitle("استيراد قاعدة البيانات — اختر النطاق")
+                            .setItems(items) { _, which ->
+                                if (which == 0) importDbRows(tmp, total)
+                                else showNumberInputDialog(
+                                    "عدد الكتب للاستيراد",
+                                    "سيتم استيراد أول هذا العدد من السجلات (المتاح: $total)",
+                                    total
+                                ) { n -> importDbRows(tmp, n) }
+                            }
+                            .setNegativeButton("إلغاء") { _, _ -> tmp.delete() }
+                            .show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    hideProgress()
+                    tmp.delete()
+                    Toast.makeText(this, "فشل استيراد قاعدة البيانات: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun countDbRows(dbFile: File): Int {
+        val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+            dbFile.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+        )
+        try {
+            db.rawQuery("SELECT COUNT(*) FROM books", null).use { c ->
+                return if (c.moveToFirst()) c.getInt(0) else 0
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    private fun importDbRows(dbFile: File, limit: Int) {
+        showProgress("جارٍ استيراد الكتب...")
+        io.execute {
+            var inserted = 0
+            var failed = 0
+            val batch = mutableListOf<Book>()
+            fun flush() {
+                if (batch.isNotEmpty()) {
+                    inserted += store.insertBooks(batch)
+                    batch.clear()
+                }
+            }
+            var db: android.database.sqlite.SQLiteDatabase? = null
+            try {
+                db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    dbFile.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+                )
+                val lim = if (limit > 0) " LIMIT $limit" else ""
+                val sql = "SELECT * FROM books ORDER BY rowid$lim"
+                var cursor: Cursor? = null
+                try {
+                    cursor = db.rawQuery(sql, null)
+                } catch (e: Exception) {
+                    cursor = db.rawQuery("SELECT * FROM books$lim", null)
+                }
+                cursor?.use { c ->
+                    val col = c.columnNames.toList()
+                    fun idx(name: String) = col.indexOf(name)
+                    val iTitle = idx("title"); val iAuthor = idx("author")
+                    val iCat = idx("category"); val iPath = idx("path")
+                    val iFormat = idx("format"); val iSize = idx("size"); val iAdded = idx("added_at")
+                    var rowIndex = 0
+                    while (c.moveToNext()) {
+                        fun str(i: Int, def: String) = if (i >= 0) c.getString(i) ?: def else def
+                        val title = str(iTitle, "كتاب")
+                        val author = str(iAuthor, "")
+                        val cat = str(iCat, "")
+                        val oldPath = str(iPath, "")
+                        var format = str(iFormat, "pdf").lowercase().removePrefix(".")
+                        if (format.isEmpty()) format = extensionOf(oldPath).lowercase().ifEmpty { "pdf" }
+                        val size = if (iSize >= 0) c.getLong(iSize) else 0L
+                        val added = if (iAdded >= 0) c.getLong(iAdded) else 0L
+                        val resolved = resolveImportedPath(oldPath, format, title, rowIndex)
+                        if (resolved == null) {
+                            failed++
+                        } else {
+                            batch.add(
+                                Book(
+                                    title = title, author = author, category = cat,
+                                    path = resolved, format = format,
+                                    size = size, addedAt = added
+                                )
+                            )
+                            if (batch.size >= 500) flush()
+                        }
+                        rowIndex++
+                    }
+                }
+                flush()
+            } catch (e: Exception) {
+                failed++
+            } finally {
+                try { db?.close() } catch (ignored: Exception) {}
+                dbFile.delete()
+            }
+            val ins = inserted; val fail = failed
+            runOnUiThread {
+                hideProgress()
+                Toast.makeText(
+                    this,
+                    if (fail > 0) "تم استيراد $ins كتاب (فشل $fail ملف غير موجود أو غير مقروء)"
+                    else "تم استيراد $ins كتاب بنجاح",
+                    Toast.LENGTH_LONG
+                ).show()
+                resetList()
+                refreshCategories()
+            }
+        }
+    }
+
+    /**
+     * Resolve an imported book's stored path to a readable local path.
+     * Existing plain/file paths on this device are kept; content URIs
+     * from another install are copied into internal storage. Returns
+     * null when the source cannot be read (record is skipped rather
+     * than inserting a dead entry).
+     */
+    private fun resolveImportedPath(oldPath: String, format: String, title: String, index: Int): String? {
+        if (oldPath.startsWith("content://")) {
+            return try {
+                val uri = Uri.parse(oldPath)
+                val dir = File(filesDir, "Books")
+                dir.mkdirs()
+                val safe = title.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").take(60).ifEmpty { "book" }
+                val ext = format.ifEmpty { "pdf" }
+                val dest = File(dir, "${safe}_${index}.$ext")
+                contentResolver.openInputStream(uri)?.use { input ->
+                    dest.outputStream().use { output -> input.copyTo(output) }
+                } ?: return null
+                if (dest.exists() && dest.length() > 0) dest.absolutePath else {
+                    dest.delete(); null
+                }
+            } catch (e: Exception) {
+                null
+            }
+        }
+        val plain = if (oldPath.startsWith("file://")) Uri.parse(oldPath).path ?: oldPath else oldPath
+        val f = File(plain)
+        return if (f.exists()) f.absolutePath else null
+    }
+
+    // ---------------- Progress ----------------
+
+    private fun showProgress(message: String) {
+        hideProgress()
+        progressDialog = ProgressDialog(this).apply {
+            setMessage(message)
+            setCancelable(false)
+            setProgressStyle(ProgressDialog.STYLE_SPINNER)
+            show()
+        }
+    }
+
+    private fun hideProgress() {
+        try { progressDialog?.dismiss() } catch (ignored: Exception) {}
+        progressDialog = null
+    }
+
+    // ---------------- Activity results ----------------
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 1001 && resultCode == RESULT_OK) {
-            val uris = mutableListOf<Uri>()
+            val uris = LinkedHashSet<Uri>()
             data?.data?.let { uris.add(it) }
             data?.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
-            // Persist the picker grants (respecting the flags the picker returned)
-            // so imported books stay accessible after reboot/process death.
-            val persistFlags = (data?.flags ?: 0) and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            uris.forEach { uri ->
-                if (persistFlags != 0) {
-                    try { contentResolver.takePersistableUriPermission(uri, persistFlags) } catch (e: Exception) { /* provider refused persistable grant; temporary grant still applies this session */ }
-                }
-                var name = uri.lastPathSegment ?: "كتاب"
-                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0) name = cursor.getString(idx)
+            val list = uris.toList()
+            importPersistFlags = (data?.flags ?: 0) and
+                (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            if (list.isEmpty()) return
+            if (list.size == 1) {
+                importFiles(list)
+            } else {
+                val items = arrayOf("الكل (${list.size} ملف)", "عدد معين من الملفات...")
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("استيراد الملفات — اختر النطاق")
+                    .setItems(items) { _, which ->
+                        if (which == 0) {
+                            importFiles(list)
+                        } else {
+                            showNumberInputDialog(
+                                "عدد الملفات للاستيراد",
+                                "سيتم استيراد أول هذا العدد من الملفات المختارة (المتاح: ${list.size})",
+                                list.size
+                            ) { n -> importFiles(list.take(n)) }
+                        }
                     }
-                }
-                val book = Book(title = name, author = "", category = "", path = uri.toString(), format = name.substringAfterLast('.', "pdf"))
-                books.add(book)
+                    .setNegativeButton("إلغاء", null)
+                    .show()
             }
-            saveBooks()
-            android.widget.Toast.makeText(this, "تم استيراد ${uris.size} كتاب", android.widget.Toast.LENGTH_SHORT).show()
-            showMainWithFilter("", "الكل")
         }
         if (requestCode == 1002 && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
-            importDb(uri)
+            importDbFlow(uri)
         }
         if (requestCode == 1003 && resultCode == RESULT_OK) {
             // Re-link an existing book whose URI permission expired.
-            // Only the file path is updated; title/author/category are preserved.
+            // Only path/format change; title/author/category are preserved.
             val uri = data?.data
-            val target = pendingRelink
-            pendingRelink = null
-            if (uri != null && target != null) {
-                val persistFlags = (data?.flags ?: 0) and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                if (persistFlags != 0) {
-                    try { contentResolver.takePersistableUriPermission(uri, persistFlags) } catch (e: Exception) { }
+            val targetId = pendingRelinkId
+            pendingRelinkId = null
+            if (uri != null && targetId != null) {
+                val flags = (data?.flags ?: 0) and
+                    (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                if (flags != 0) {
+                    try { contentResolver.takePersistableUriPermission(uri, flags) } catch (ignored: Exception) {}
                 }
-                var pickedName: String? = null
-                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                        if (idx >= 0) pickedName = cursor.getString(idx)
+                val pickedName = queryColumn(uri, OpenableColumns.DISPLAY_NAME)
+                val afterDot = pickedName?.substringAfterLast('.', "") ?: ""
+                val newFormat = if (afterDot.isNotEmpty()) afterDot.lowercase() else "pdf"
+                val newPath = uri.toString()
+                io.execute {
+                    store.updatePath(targetId, newPath, newFormat)
+                    val updated = store.bookById(targetId)
+                    runOnUiThread {
+                        if (updated != null) adapter.updateBook(updated)
+                        Toast.makeText(this, "تم ربط الملف بالكتاب بنجاح", Toast.LENGTH_SHORT).show()
                     }
-                }
-                val idx = books.indexOf(target)
-                if (idx >= 0) {
-                    val afterDot = pickedName?.substringAfterLast('.', "") ?: ""
-                    val newFormat = if (afterDot.isNotEmpty()) afterDot else target.format
-                    books[idx] = target.copy(path = uri.toString(), format = newFormat)
-                    saveBooks()
-                    android.widget.Toast.makeText(this, "تم ربط الملف بالكتاب بنجاح", android.widget.Toast.LENGTH_SHORT).show()
-                    showMainWithFilter("", "الكل")
                 }
             }
         }
+    }
+
+    companion object {
+        const val PAGE_SIZE = 60
+        const val FILE_PROVIDER_AUTHORITY = "com.shiati.library.fileprovider"
     }
 }

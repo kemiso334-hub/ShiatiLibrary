@@ -19,7 +19,6 @@
             </intent-filter>
         </activity>
         <receiver android:name=".QuranVerseReceiver" android:exported="false" />
-        <activity android:name=".PdfReaderActivity" android:exported="false" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="com.shiati.library.fileprovider"

@@ -10,8 +10,8 @@ android {
         applicationId = "com.shiati.library"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "7.2"
+        versionCode = 10
+        versionName = "7.3"
     }
     buildTypes {
         release {
@@ -32,7 +32,5 @@ dependencies {
     implementation(libs.core.ktx)
     implementation(libs.appcompat)
     implementation(libs.material)
-    implementation(libs.viewpager2)
-    implementation(libs.kotlinx.coroutines.android)
     implementation(libs.recyclerview)
 }

@@ -678,17 +678,34 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val mime = mimeForBook(b)
-        // Prefer our own readers when installed, then fall back to any handler.
-        val preferred = when (b.format.lowercase()) {
+
+        // External mode (readerInternal == false) OR internal reader failed:
+        // Try ONLY the specific external packages (Shiati PDF / Shiati Doc).
+        // Do NOT fall back to system chooser to avoid accidentally opening
+        // the internal reader again via its manifest intent filters.
+        val externalPkg = when (fmt) {
             "pdf" -> "com.karrar.shiatipdf"
             "docx" -> "com.karrar.shiatidoc"
             else -> null
         }
-        if (preferred != null && tryView(uri, mime, preferred)) return
+
+        if (externalPkg != null) {
+            if (tryView(uri, mime, externalPkg)) return
+            // External app not installed — tell the user explicitly.
+            val appName = if (fmt == "pdf") "شيعتي PDF" else "مستند شيعتي"
+            Toast.makeText(
+                this,
+                "التطبيق \"$appName\" غير مثبت. ثبّته من المتجر أو فعّل \"وضع الفتح: داخل المكتبة\" من الزر أعلاه.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        // For other formats (doc, xls, ppt, odt, rtf, txt...): try any external handler.
         if (tryView(uri, mime, null)) return
         Toast.makeText(
             this,
-            "لا يوجد تطبيق لفتح هذا النوع من الملفات (ثبّت شيعتي PDF أو مستند شيعتي أو مستندات Honor)",
+            "لا يوجد تطبيق لفتح هذا النوع من الملفات (ثبّت مستندات Honor أو تطبيق آخر يدعم هذا التنسيق)",
             Toast.LENGTH_LONG
         ).show()
     }

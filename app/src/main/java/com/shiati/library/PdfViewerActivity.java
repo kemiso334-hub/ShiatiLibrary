@@ -58,6 +58,7 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
     private ImageView[] vertPages;
     private boolean verticalMode = false;
     private float vertZoom = 1.0f;
+    private boolean vertSetupInProgress = false; // guard against concurrent setup
 
     private TextView pageInfo;
     private TextView pagePill;
@@ -565,12 +566,12 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
         if (verticalMode) {
             pdfView.setVisibility(View.GONE);
             vertHScroll.setVisibility(View.VISIBLE);
-            if (vertPages == null) setupVertical(cur);
-            else {
-                updateVertPageWidths();
-                loadVertWindow(cur);
-                scrollVertToPage(cur);
-                updatePageInfo();
+            if (vertPages == null) {
+                setupVertical(cur);
+            } else {
+                // Ensure any stale renderer is cleaned up before reusing
+                cleanupVerticalRenderer();
+                setupVertical(cur);
             }
         } else {
             vertHScroll.setVisibility(View.GONE);
@@ -643,14 +644,25 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
         if (pdfView != null) pdfView.setVisibility(View.VISIBLE);
     }
 
+    private void cleanupVerticalRenderer() {
+        if (vertRenderer != null) {
+            try { vertRenderer.close(); } catch (Exception ignored) {}
+            vertRenderer = null;
+        }
+        if (vertPfd != null) {
+            try { vertPfd.close(); } catch (Exception ignored) {}
+            vertPfd = null;
+        }
+        vertPageCount = 0;
+    }
+
     private void setupVertical(final int startPage) {
+        if (vertSetupInProgress) return;
+        vertSetupInProgress = true;
+
         vertContainer.removeAllViews();
-        try {
-            if (vertRenderer != null) vertRenderer.close();
-            if (vertPfd != null) vertPfd.close();
-        } catch (Exception ignored) {}
-        vertRenderer = null;
-        vertPfd = null;
+        cleanupVerticalRenderer();
+
         if (pdfPath != null && pdfPath.startsWith("content://")) {
             // Copying a large book can take seconds: keep it off the UI
             // thread, then build the vertical views back on it.
@@ -660,12 +672,14 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
                         final File f = resolvePdfFile();
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
+                                vertSetupInProgress = false;
                                 if (!isFinishing()) buildVerticalWithFile(f, startPage);
                             }
                         });
                     } catch (final Exception e) {
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
+                                vertSetupInProgress = false;
                                 if (!isFinishing()) {
                                     Toast.makeText(PdfViewerActivity.this, "خطأ: " + e.getMessage(), Toast.LENGTH_SHORT).show();
                                     revertToHorizontalMode();
@@ -682,6 +696,8 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
         } catch (IOException e) {
             Toast.makeText(this, "خطأ: " + e.getMessage(), Toast.LENGTH_SHORT).show();
             revertToHorizontalMode();
+        } finally {
+            vertSetupInProgress = false;
         }
     }
 
@@ -859,10 +875,11 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
     }
 
     private Bitmap renderVertPage(int idx) {
-        if (vertRenderer == null) return null;
+        PdfRenderer renderer = vertRenderer; // local copy to avoid race
+        if (renderer == null) return null;
         PdfRenderer.Page page = null;
         try {
-            page = vertRenderer.openPage(idx);
+            page = renderer.openPage(idx);
             int w = page.getWidth(), h = page.getHeight();
             int screenW = vertWinW > 0 ? vertWinW : getResources().getDisplayMetrics().widthPixels;
             int pw = Math.min((int) (screenW * vertZoom), 1800);
@@ -899,12 +916,16 @@ public class PdfViewerActivity extends Activity implements PdfPageView.PageChang
     private synchronized void loadVertPage(final int idx) {
         if (vertLoaded == null || idx < 0 || idx >= vertLoaded.length || vertLoaded[idx]) return;
         if (idx < vertWindowStart || idx > vertWindowEnd) return;
+        if (vertRenderer == null) return; // renderer closed during background work
         vertLoaded[idx] = true;
         final Bitmap bmp = renderVertPage(idx);
-        if (bmp == null) return;
+        if (bmp == null) {
+            vertLoaded[idx] = false; // allow retry
+            return;
+        }
         runOnUiThread(new Runnable() {
             @Override public void run() {
-                if (vertPages != null && idx < vertPages.length) {
+                if (vertPages != null && idx < vertPages.length && vertRenderer != null) {
                     if (vertAspect != null && bmp.getWidth() > 0) {
                         vertAspect[idx] = (float) bmp.getHeight() / bmp.getWidth();
                     }
